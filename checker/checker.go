@@ -861,7 +861,8 @@ func (cm *CheckManager) check(ctx context.Context, sip string, job proxyJob) (fl
 		// HTTPS leg: proves the proxy relays TLS (and, with deep, POST+WebSocket) faithfully.
 		// A substituting honeypot passes this — it relays 443 — so it is liveness, not integrity.
 		o, err := cm.owned.Probe(ctx, job.typ+"://"+job.addr, cm.cfg.ConnectTimeout, cm.cfg.CheckServiceDeep)
-		if err != nil {
+		httpsOK := err == nil
+		if err != nil && !cm.owned.HoneypotGate() {
 			return 0, "", false, "" // dead/unreachable proxy — ordinary failure, no quarantine
 		}
 		if cm.owned.HoneypotGate() {
@@ -869,10 +870,16 @@ func (cm *CheckManager) check(ctx context.Context, sip string, job proxyJob) (fl
 			// our fresh nonce, which a content-substituting exit cannot forge. It is authoritative
 			// for BOTH honeypot and anonymity, because only over plaintext can a forwarding proxy
 			// add Via/X-Forwarded-For headers (the encrypted CONNECT leg cannot reveal them).
+			//
+			// Run it even when the HTTPS liveness leg did NOT pass: crude echo-honeypots (the
+			// Tor-exit $_SERVER-echo class) often cannot relay TLS at all, so the HTTPS leg fails,
+			// yet they still echo plaintext. We must positively catch that as tamper rather than
+			// let it hide as "inconclusive". The plaintext leg runs at most once per proxy.
 			op, perr := cm.owned.ProbePlaintext(ctx, job.typ+"://"+job.addr, cm.cfg.ConnectTimeout)
 			if perr != nil {
 				if errors.Is(perr, checkservice.ErrTampered) {
-					// Positive honeypot verdict → permanent quarantine.
+					// Positive honeypot verdict (substituted/echoed plaintext body) → permanent
+					// quarantine, whether or not the HTTPS liveness leg passed.
 					return 0, "", false, "honeypot: plaintext response not validly signed (" + perr.Error() + ")"
 				}
 				// Integrity could not be POSITIVELY confirmed (the proxy could not carry
@@ -887,6 +894,13 @@ func (cm *CheckManager) check(ctx context.Context, sip string, job proxyJob) (fl
 				// never served this cycle, but re-check eligible like any ordinary failure. Only
 				// genuine tamper/substitution (ErrTampered above) earns permanent quarantine.
 				log.Printf("checker: rejected %s %s (transparent/leaking egress IP), re-check eligible", job.typ, job.addr)
+				return 0, "", false, ""
+			}
+			if !httpsOK {
+				// Faithful signed plaintext, but the HTTPS liveness leg did not pass: the proxy is
+				// honest (not a honeypot) yet not usable over TLS. Serving policy is unchanged —
+				// it still requires the HTTPS leg — so this is inconclusive/not served, re-check
+				// eligible. Never quarantine (it proved faithful).
 				return 0, "", false, ""
 			}
 			return time.Since(start).Seconds(), tier, true, ""

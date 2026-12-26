@@ -135,6 +135,69 @@ func plaintextUnreachableProxy(t *testing.T) string {
 	return strings.TrimPrefix(ts.URL, "http://")
 }
 
+// httpsFailEchoHoneypot cannot relay TLS at all (CONNECT fails) — like the crude Tor-exit
+// echo-honeypots observed live — but still ECHOES a $_SERVER-style dump for a plaintext GET
+// (an unsigned 200). The HTTPS liveness leg is inconclusive, yet the plaintext leg must still
+// positively classify it as tamper → permanent quarantine.
+func httpsFailEchoHoneypot(t *testing.T) string {
+	t.Helper()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect {
+			http.Error(w, "no CONNECT", http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "REMOTE_ADDR=203.0.113.9\nHTTP_HOST="+r.Host+"\nREQUEST_METHOD="+r.Method+"\n")
+	}))
+	t.Cleanup(ts.Close)
+	return strings.TrimPrefix(ts.URL, "http://")
+}
+
+// httpsFailFaithfulPlaintext cannot relay TLS (CONNECT fails) but relays a plaintext GET
+// faithfully to our signed service (a valid signed Observation, no leak). HTTPS inconclusive +
+// plaintext faithful → NOT a honeypot: never quarantined, and — serving still requires the
+// HTTPS leg — not served, re-check eligible.
+func httpsFailFaithfulPlaintext(t *testing.T) string {
+	t.Helper()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodConnect {
+			http.Error(w, "no CONNECT", http.StatusBadGateway)
+			return
+		}
+		req, err := http.NewRequest(r.Method, r.URL.String(), r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		req.Header = r.Header.Clone()
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		for k, v := range resp.Header {
+			w.Header()[k] = v
+		}
+		w.WriteHeader(resp.StatusCode)
+		_, _ = io.Copy(w, resp.Body)
+	}))
+	t.Cleanup(ts.Close)
+	return strings.TrimPrefix(ts.URL, "http://")
+}
+
+// httpsFailPlaintextUnreachable cannot relay TLS (CONNECT fails) and cannot carry plaintext to
+// our service (answers 502 to everything). Both legs inconclusive → not served, not quarantined.
+func httpsFailPlaintextUnreachable(t *testing.T) string {
+	t.Helper()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "no CONNECT / no plaintext", http.StatusBadGateway)
+	}))
+	t.Cleanup(ts.Close)
+	return strings.TrimPrefix(ts.URL, "http://")
+}
+
 func ownedCfg() *config.Config {
 	return &config.Config{Workers: 1, Timeout: 3 * time.Second, ConnectTimeout: time.Second}
 }
@@ -297,4 +360,80 @@ func TestSignedHoneypot_GateOffPreservesHTTPSOnly(t *testing.T) {
 	if !ok || tier != "" || reason != "" {
 		t.Fatalf("gate-off owned check: tier=%q ok=%v reason=%q; want elite-unknown pass, no quarantine", tier, ok, reason)
 	}
+}
+
+// (d) Crude echo-honeypots often CANNOT relay TLS at all, so the HTTPS liveness leg fails
+// through them. The gate still runs the signed plaintext leg ONCE for tamper classification:
+// an unsigned 200 echo → positive tamper → permanent (non-deleting) quarantine; a faithful
+// signed reply → not a honeypot (inconclusive/not served, re-check eligible); both legs failing
+// → genuinely inconclusive (not served, not quarantined).
+func TestSignedHoneypot_HTTPSFailStillTamperClassified(t *testing.T) {
+	t.Run("echo_honeypot_quarantined", func(t *testing.T) {
+		d := newTestDB(t)
+		cm, _ := ownedPlaintextFixture(t, ownedCfg(), d)
+		addr := httpsFailEchoHoneypot(t)
+		job := proxyJob{typ: "http", addr: addr}
+		// Pretend it had previously validated and was in the served pool.
+		if err := d.StoreProxy("http", addr, 0.1, "2030-01-01 00:00:00"); err != nil {
+			t.Fatal(err)
+		}
+		_, _, ok, reason := cm.check(context.Background(), "1.1.1.1", job)
+		if ok || !strings.Contains(reason, "honeypot") {
+			t.Fatalf("https-fail echo honeypot: ok=%v reason=%q; want tamper quarantine reason", ok, reason)
+		}
+		// Enforce exactly as the cycle consumer does.
+		if err := d.Quarantine(job.typ, job.addr, reason); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := d.GetProxiesByType("http"); len(got) != 0 {
+			t.Fatalf("quarantined honeypot still served by GetProxiesByType: %v", got)
+		}
+		if rows, _ := d.GetProxyRows("http"); len(rows) != 0 {
+			t.Fatalf("quarantined honeypot still in GetProxyRows: %v", rows)
+		}
+		// Non-deleting: the live row must still PHYSICALLY exist.
+		if n, err := d.CountByType("http"); err != nil || n != 1 {
+			t.Fatalf("CountByType = %d, %v; want live row physically retained (1), quarantine must not delete", n, err)
+		}
+		if q, err := d.IsQuarantined("http", addr); err != nil || !q {
+			t.Fatalf("IsQuarantined = %v, %v; want true, nil", q, err)
+		}
+	})
+
+	t.Run("faithful_plaintext_not_quarantined_not_served", func(t *testing.T) {
+		d := newTestDB(t)
+		cm, _ := ownedPlaintextFixture(t, ownedCfg(), d)
+		addr := httpsFailFaithfulPlaintext(t)
+		_, tier, ok, reason := cm.check(context.Background(), "1.1.1.1", proxyJob{typ: "http", addr: addr})
+		// HTTPS leg failed, so NOT served even though plaintext was faithful; and NOT a honeypot.
+		if ok {
+			t.Fatalf("https-fail faithful proxy served despite failing the HTTPS leg: tier=%q", tier)
+		}
+		if reason != "" {
+			t.Fatalf("faithful plaintext must NOT quarantine, got reason=%q", reason)
+		}
+		if list, _ := d.QuarantinedList(); len(list) != 0 {
+			t.Fatalf("faithful proxy was quarantined: %+v", list)
+		}
+		// Re-check eligible: storable and served later.
+		if err := d.StoreProxy("http", addr, 0.1, "2030-01-01 00:00:00"); err != nil {
+			t.Fatal(err)
+		}
+		if got, _ := d.GetProxiesByType("http"); len(got) == 0 {
+			t.Fatal("faithful proxy not re-addable/servable (should be re-check eligible)")
+		}
+	})
+
+	t.Run("both_legs_inconclusive_not_quarantined", func(t *testing.T) {
+		d := newTestDB(t)
+		cm, _ := ownedPlaintextFixture(t, ownedCfg(), d)
+		addr := httpsFailPlaintextUnreachable(t)
+		_, _, ok, reason := cm.check(context.Background(), "1.1.1.1", proxyJob{typ: "http", addr: addr})
+		if ok || reason != "" {
+			t.Fatalf("both-inconclusive proxy: ok=%v reason=%q; want not served + no quarantine", ok, reason)
+		}
+		if list, _ := d.QuarantinedList(); len(list) != 0 {
+			t.Fatalf("inconclusive proxy was quarantined: %+v", list)
+		}
+	})
 }

@@ -197,6 +197,13 @@ fresh nonce, which a content-substituting exit cannot forge:
   *inconclusive*: integrity is not positively confirmed, so the proxy is **not served**,
   but it is not quarantined.
 
+The signed plaintext leg runs **even when the HTTPS liveness leg fails** (once per proxy):
+crude echo-honeypots often cannot relay TLS at all, so a tamper check gated behind HTTPS
+would miss them. If the HTTPS leg fails but the plaintext leg returns an unsigned echo ⇒
+still **tamper ⇒ permanent quarantine**; if the plaintext leg is faithful ⇒ not a honeypot
+(the proxy is still **not served**, because serving requires the HTTPS leg to pass, and stays
+re-check eligible); if both legs are inconclusive ⇒ not served, not quarantined.
+
 A quarantined proxy is excluded from every API/relay response
 (`GetProxiesByType`/`GetProxyRows`), refused by the store path, and never re-tested or
 re-added by harvesting/discovery. Quarantine is **forever** — no TTL, never pruned by
