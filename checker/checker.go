@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -136,6 +137,10 @@ type checkResult struct {
 	rt        float64
 	anon      string
 	ok        bool
+	// quarantine, when non-empty, is the reason a proxy must be PERMANENTLY quarantined
+	// (honeypot/plaintext-tamper/leak) — a definitive verdict, never an outage. The cycle
+	// consumer records it in the DB and evicts the proxy; such a result is never "suspended".
+	quarantine string
 }
 
 // pruneThreshold is how many CONSECUTIVE failed rechecks a stored proxy must accumulate
@@ -277,7 +282,7 @@ func (cm *CheckManager) RunCycle(ctx context.Context) {
 	log.Printf("checker: cycle start (self-IP %s): validating %d candidates (%d from lists/scan, %d re-checks) with %d workers", sip, len(jobs), fresh, recheck, cm.cfg.Workers)
 
 	stored := map[string]int{}
-	var okCount, prunedCount, processed int
+	var okCount, prunedCount, quarantinedCount, processed int
 	cycleSuspended := false
 	var prune = map[string][]string{}
 	// Persist each survivor AS IT PASSES (not at end of cycle), so the API/relay see fresh
@@ -288,6 +293,22 @@ func (cm *CheckManager) RunCycle(ctx context.Context) {
 		// An endpoint outage is not an upstream failure.
 		if r.suspended {
 			cycleSuspended = true
+			continue
+		}
+		// Permanent quarantine (honeypot/tamper/leak): record it + evict from the live pool,
+		// and drop any adaptive/failure state. It is never re-tested or re-added (forever).
+		if r.quarantine != "" {
+			quarantinedCount++
+			delete(cm.recheckFails, key)
+			delete(cm.streak, key)
+			delete(cm.nextRecheck, key)
+			if cm.db != nil {
+				if err := cm.db.Quarantine(r.job.typ, r.job.addr, r.quarantine); err != nil {
+					log.Printf("checker: quarantine %s %s: %v", r.job.typ, r.job.addr, err)
+				} else {
+					log.Printf("checker: QUARANTINED %s %s — %s", r.job.typ, r.job.addr, r.quarantine)
+				}
+			}
 			continue
 		}
 		if r.ok {
@@ -398,9 +419,13 @@ func (cm *CheckManager) RunCycle(ctx context.Context) {
 		geoNote = fmt.Sprintf(", geo +%d (%d total)", cur-cm.lastGeoResolved, cur)
 		cm.lastGeoResolved = cur
 	}
-	log.Printf("checker: cycle done in %s: %d/%d validated OK (http=%d https=%d socks4=%d socks5=%d), %d pruned dead%s",
+	quarNote := ""
+	if quarantinedCount > 0 {
+		quarNote = fmt.Sprintf(", %d quarantined (honeypot/leak)", quarantinedCount)
+	}
+	log.Printf("checker: cycle done in %s: %d/%d validated OK (http=%d https=%d socks4=%d socks5=%d), %d pruned dead%s%s",
 		time.Since(start).Round(time.Second), okCount, len(jobs),
-		stored["http"], stored["https"], stored["socks4"], stored["socks5"], prunedCount, geoNote)
+		stored["http"], stored["https"], stored["socks4"], stored["socks5"], prunedCount, quarNote, geoNote)
 }
 
 // gatherCandidates builds the dedup'd job set for a cycle and the list of scan-result
@@ -410,6 +435,21 @@ func (cm *CheckManager) RunCycle(ctx context.Context) {
 func (cm *CheckManager) gatherCandidates(ctx context.Context) (jobs []proxyJob, scanIPs []string) {
 	seen := map[proxyJob]int{}
 	newCount := 0
+	// Permanently-quarantined proxies are never re-tested. Rechecks come from
+	// GetProxiesByType (which already excludes them), but fresh candidates from scan results
+	// and public lists are filtered here. Loaded once per cycle.
+	quarantined := map[string]struct{}{}
+	if cm.db != nil {
+		if rows, err := cm.db.QuarantinedList(); err == nil {
+			for _, q := range rows {
+				quarantined[q.Typ+"|"+q.Proxy] = struct{}{}
+			}
+		}
+	}
+	isQuar := func(addr, typ string) bool {
+		_, bad := quarantined[typ+"|"+strings.TrimSpace(addr)]
+		return bad
+	}
 	add := func(addr, typ string, recheck bool) bool {
 		addr = strings.TrimSpace(addr)
 		if addr == "" {
@@ -440,6 +480,11 @@ func (cm *CheckManager) gatherCandidates(ctx context.Context) (jobs []proxyJob, 
 			for _, ipPort := range allScan {
 				complete := true
 				for _, typ := range testableTypes {
+					// A quarantined (ip,type) is permanently handled — skip it without
+					// blocking consumption of the untyped scan result for the other types.
+					if isQuar(ipPort, typ) {
+						continue
+					}
 					if !add(ipPort, typ, false) {
 						complete = false
 					}
@@ -489,6 +534,9 @@ func (cm *CheckManager) gatherCandidates(ctx context.Context) (jobs []proxyJob, 
 						}
 						if cm.cfg.MaxCandidates > 0 && newCount >= cm.cfg.MaxCandidates {
 							break
+						}
+						if isQuar(p, typ) {
+							continue // never re-test a quarantined proxy
 						}
 						add(p, typ, false)
 						visited++
@@ -595,16 +643,18 @@ func (cm *CheckManager) validateStreamChan(ctx context.Context, sip string, work
 					}
 					cm.scheduling.lastRecheckLag.Store(int64(lag))
 				}
-				rt, anon, ok := cm.check(ctx, sip, job)
+				rt, anon, ok, quarantine := cm.check(ctx, sip, job)
+				// A quarantine verdict (honeypot/tamper/leak) is definitive — never excuse it
+				// as an endpoint outage. Only an ordinary failure (no reason) may be suspended.
 				suspended := false
-				if !ok && cm.owned != nil {
+				if !ok && quarantine == "" && cm.owned != nil {
 					suspended = ctx.Err() != nil || !cm.owned.Healthy(ctx)
 				}
 				if release != nil {
 					release()
 				}
 				select {
-				case out <- checkResult{job: job, rt: rt, anon: anon, ok: ok, suspended: suspended}:
+				case out <- checkResult{job: job, rt: rt, anon: anon, ok: ok, suspended: suspended, quarantine: quarantine}:
 				case <-ctx.Done():
 					return
 				}
@@ -643,6 +693,12 @@ func (cm *CheckManager) ValidateAndStoreStream(ctx context.Context, ipPorts <-ch
 				continue
 			}
 			for _, typ := range testableTypes {
+				// Never re-test a permanently-quarantined proxy.
+				if cm.db != nil {
+					if q, _ := cm.db.IsQuarantined(typ, hp); q {
+						continue
+					}
+				}
 				select {
 				case in <- proxyJob{addr: hp, typ: typ}:
 				case <-ctx.Done():
@@ -662,6 +718,17 @@ func (cm *CheckManager) ValidateAndStoreStream(ctx context.Context, ipPorts <-ch
 		if time.Since(lastLog) >= 30*time.Second {
 			log.Printf("discover: validated %d candidates, stored %d (%d net-new) so far", processed, stored, len(netNew))
 			lastLog = time.Now()
+		}
+		// A honeypot/tamper/leak verdict permanently quarantines the proxy (and evicts it).
+		if r.quarantine != "" {
+			if cm.db != nil {
+				if err := cm.db.Quarantine(r.job.typ, r.job.addr, r.quarantine); err != nil {
+					log.Printf("discover: quarantine %s %s: %v", r.job.typ, r.job.addr, err)
+				} else {
+					log.Printf("discover: QUARANTINED %s %s — %s", r.job.typ, r.job.addr, r.quarantine)
+				}
+			}
+			continue
 		}
 		if !r.ok || cm.db == nil {
 			continue
@@ -775,20 +842,51 @@ func classifyAnon(sip string, res ipResult) (tier string, leaked bool) {
 // failing over on an endpoint-level error (e.g. 503) but treating a TRANSPORT error as a
 // dead proxy (no point trying other endpoints through it). Closes idle connections so a
 // full sweep doesn't leak a transport/fd per proxy.
-func (cm *CheckManager) check(ctx context.Context, sip string, job proxyJob) (float64, string, bool) {
+//
+// The final return value is a QUARANTINE REASON: when non-empty the proxy tampered with
+// plaintext (honeypot) or leaked our IP (transparent) and must be permanently excluded —
+// this is distinct from an empty reason with ok=false, which is an ordinary (prune-eligible,
+// possibly transient) failure.
+func (cm *CheckManager) check(ctx context.Context, sip string, job proxyJob) (float64, string, bool, string) {
 	if sip == "" {
-		return 0, "", false
+		return 0, "", false, ""
 	}
 	if cm.owned != nil {
 		start := time.Now()
+		// HTTPS leg: proves the proxy relays TLS (and, with deep, POST+WebSocket) faithfully.
+		// A substituting honeypot passes this — it relays 443 — so it is liveness, not integrity.
 		o, err := cm.owned.Probe(ctx, job.typ+"://"+job.addr, cm.cfg.ConnectTimeout, cm.cfg.CheckServiceDeep)
 		if err != nil {
-			return 0, "", false
+			return 0, "", false, "" // dead/unreachable proxy — ordinary failure, no quarantine
 		}
+		if cm.owned.HoneypotGate() {
+			// Signed PLAINTEXT integrity leg: the correct answer is an Ed25519 signature over
+			// our fresh nonce, which a content-substituting exit cannot forge. It is authoritative
+			// for BOTH honeypot and anonymity, because only over plaintext can a forwarding proxy
+			// add Via/X-Forwarded-For headers (the encrypted CONNECT leg cannot reveal them).
+			op, perr := cm.owned.ProbePlaintext(ctx, job.typ+"://"+job.addr, cm.cfg.ConnectTimeout)
+			if perr != nil {
+				if errors.Is(perr, checkservice.ErrTampered) {
+					// Positive honeypot verdict → permanent quarantine.
+					return 0, "", false, "honeypot: plaintext response not validly signed (" + perr.Error() + ")"
+				}
+				// Integrity could not be POSITIVELY confirmed (the proxy could not carry
+				// plaintext to our service). Do not serve — but not a honeypot, so no quarantine.
+				return 0, "", false, ""
+			}
+			tier, leaked := classifyAnon(sip, ipResult{origin: op.Origin, headers: op.Headers, hasHeaders: true})
+			if leaked {
+				// Transparent proxy leaking our egress IP (Origin or a revealing header) →
+				// permanent quarantine.
+				return 0, "", false, "leaking: checker egress IP observed on the signed plaintext leg"
+			}
+			return time.Since(start).Seconds(), tier, true, ""
+		}
+		// No plaintext gate configured: preserve the prior HTTPS-only behaviour exactly. An
+		// encrypted visitor path cannot reveal a forwarding proxy's plaintext headers, so tier
+		// stays "unknown"; a leak (our egress seen as the origin) is rejected but not quarantined.
 		_, leaked := classifyAnon(sip, ipResult{origin: o.Origin, headers: o.Headers, hasHeaders: true})
-		// An encrypted visitor path cannot reveal a forwarding proxy's plaintext
-		// header behavior. Do not label it elite based on xrok-added headers.
-		return time.Since(start).Seconds(), "", !leaked
+		return time.Since(start).Seconds(), "", !leaked, ""
 	}
 	timeout := cm.cfg.Timeout
 	if timeout <= 0 {
@@ -816,7 +914,7 @@ func (cm *CheckManager) check(ctx context.Context, sip string, job proxyJob) (fl
 	} else {
 		proxyURL, err := url.Parse(job.typ + "://" + job.addr)
 		if err != nil {
-			return 0, "", false
+			return 0, "", false, ""
 		}
 		transport = &http.Transport{Proxy: http.ProxyURL(proxyURL), DialContext: dialer.DialContext}
 		if job.typ == "https" {
@@ -841,7 +939,7 @@ func (cm *CheckManager) check(ctx context.Context, sip string, job proxyJob) (fl
 		if err != nil {
 			// Transport error → the PROXY failed (unreachable/refused/timeout), not the
 			// endpoint; other endpoints won't fare better through a dead proxy.
-			return 0, "", false
+			return 0, "", false, ""
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
 		rt := time.Since(start).Seconds()
@@ -858,23 +956,31 @@ func (cm *CheckManager) check(ctx context.Context, sip string, job proxyJob) (fl
 		// endpoint didn't reflect headers).
 		tier, leaked := classifyAnon(sip, res)
 		if leaked {
-			return 0, "", false
+			return 0, "", false, ""
 		}
-		// Honeypot/tamper check: reject proxies that rewrite plaintext HTTP responses.
-		if cm.cfg.HoneypotCheck && !honeypotClean(ctx, client, honeypotCanaries) {
-			return 0, "", false
+		// Honeypot/tamper check: reject proxies that rewrite plaintext HTTP responses. Without
+		// the owned signed service we have no unforgeable proof, so tampering here is only a
+		// reject (reason ""), never a permanent quarantine. all-canaries-unreachable reports
+		// confirmed=false (integrity NOT positively confirmed); to avoid breaking the public
+		// default we still admit it (clean=true) rather than fail every proxy that can't reach
+		// the external canaries — the signed owned path is where "unconfirmed ⇒ not served".
+		if cm.cfg.HoneypotCheck {
+			if clean, _ := honeypotClean(ctx, client, honeypotCanaries); !clean {
+				return 0, "", false, ""
+			}
 		}
-		return rt, tier, true
+		return rt, tier, true, ""
 	}
-	return 0, "", false
+	return 0, "", false, ""
 }
 
 // honeypotClean fetches plaintext canaries through the proxy client (in order) and reports
-// whether it is untampered. It is FALSE-POSITIVE-SAFE: transport errors / non-200 (the
-// endpoint being unreachable through this proxy) fall through to the next canary; only a
-// clean 200 whose body fails the canary's check (e.g. HTML where an IP was expected) is
-// treated as tampering. If NO canary responds, it returns true (don't penalize).
-func honeypotClean(ctx context.Context, client *http.Client, canaries []canary) bool {
+// (clean, confirmed). It is FALSE-POSITIVE-SAFE: transport errors / non-200 (the endpoint being
+// unreachable through this proxy) fall through to the next canary; only a clean 200 whose body
+// fails the canary's check (e.g. HTML where an IP was expected) is treated as tampering
+// (clean=false, confirmed=true). If NO canary responds, integrity could not be POSITIVELY
+// confirmed → (clean=true, confirmed=false): "unknown/not-confirmed", not silently proven clean.
+func honeypotClean(ctx context.Context, client *http.Client, canaries []canary) (clean bool, confirmed bool) {
 	for _, c := range canaries {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url, nil)
 		if err != nil {
@@ -890,9 +996,9 @@ func honeypotClean(ctx context.Context, client *http.Client, canaries []canary) 
 		if resp.StatusCode != http.StatusOK {
 			continue
 		}
-		return c.ok(string(body)) // first responsive canary decides
+		return c.ok(string(body)), true // first responsive canary decides (confirmed)
 	}
-	return true
+	return true, false // nothing responded — unknown/not-confirmed
 }
 
 // refreshCacheFromDB rebuilds the in-memory cache (read by the relay selector and the

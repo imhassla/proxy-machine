@@ -251,6 +251,80 @@ func TestPruneDiscoveredOrphans(t *testing.T) {
 	}
 }
 
+func TestQuarantinePersistenceAndExclusion(t *testing.T) {
+	d := setupDB(t)
+	const addr = "1.2.3.4:8080"
+	if err := d.StoreProxy("http", addr, 0.1, "2030-01-01 00:00:00"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := d.GetProxiesByType("http"); len(got) != 1 {
+		t.Fatalf("precondition: stored proxy not present: %v", got)
+	}
+
+	if err := d.Quarantine("http", addr, "honeypot: plaintext tampered"); err != nil {
+		t.Fatal(err)
+	}
+	// Excluded from everything served, and evicted from the live table in the same op.
+	if got, _ := d.GetProxiesByType("http"); len(got) != 0 {
+		t.Fatalf("quarantined proxy still served: %v", got)
+	}
+	if rows, _ := d.GetProxyRows("http"); len(rows) != 0 {
+		t.Fatalf("quarantined proxy still in rows: %v", rows)
+	}
+	if q, err := d.IsQuarantined("http", addr); err != nil || !q {
+		t.Fatalf("IsQuarantined = %v, %v; want true, nil", q, err)
+	}
+	// A different type/addr is NOT quarantined.
+	if q, _ := d.IsQuarantined("socks5", addr); q {
+		t.Fatal("quarantine leaked across proxy type")
+	}
+	list, err := d.QuarantinedList()
+	if err != nil || len(list) != 1 || list[0].Proxy != addr || list[0].Typ != "http" || list[0].Reason == "" || list[0].Since == "" {
+		t.Fatalf("QuarantinedList = %+v, %v", list, err)
+	}
+
+	// Cannot be re-added via StoreProxy/StoreProxyTier (silent refuse, not an error).
+	if err := d.StoreProxyTier("http", addr, 0.05, "2031-01-01 00:00:00", "elite"); err != nil {
+		t.Fatalf("StoreProxyTier should silently refuse, got error: %v", err)
+	}
+	if got, _ := d.GetProxiesByType("http"); len(got) != 0 {
+		t.Fatalf("quarantined proxy was re-added via store: %v", got)
+	}
+
+	// ProxyExists treats it as permanently known; RecordDiscovered is a no-op.
+	if ex, err := d.ProxyExists("http", addr); err != nil || !ex {
+		t.Fatalf("ProxyExists = %v, %v; quarantined proxy must count as existing", ex, err)
+	}
+	if err := d.EnsureDiscoveredTable(); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.RecordDiscovered("http", addr, "t"); err != nil {
+		t.Fatal(err)
+	}
+	var discovered int
+	if err := d.conn.QueryRow("SELECT COUNT(*) FROM _discovered WHERE typ='http' AND proxy=?", addr).Scan(&discovered); err != nil {
+		t.Fatal(err)
+	}
+	if discovered != 0 {
+		t.Fatalf("quarantined proxy recorded in _discovered (%d rows)", discovered)
+	}
+
+	// Quarantine is FOREVER: PruneStale with a far-future cutoff never removes it.
+	if _, err := d.PruneStale("2099-01-01 00:00:00"); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ := d.QuarantinedList(); len(list) != 1 {
+		t.Fatalf("PruneStale removed a quarantine entry: %+v", list)
+	}
+	// Re-quarantine keeps the ORIGINAL reason/since (idempotent).
+	if err := d.Quarantine("http", addr, "different reason"); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ := d.QuarantinedList(); len(list) != 1 || list[0].Reason != "honeypot: plaintext tampered" {
+		t.Fatalf("re-quarantine changed original record: %+v", list)
+	}
+}
+
 func TestPruneGeoOrphans(t *testing.T) {
 	d := setupDB(t)
 	// One live proxy (whose host has geo) and one orphan geo row (no backing proxy), plus an

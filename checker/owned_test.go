@@ -67,10 +67,10 @@ func TestOwnedCheckerUsesOnlyOwnedEndpoints(t *testing.T) {
 	proxy := httptest.NewServer(http.HandlerFunc(connectHandler))
 	defer proxy.Close()
 	job := proxyJob{typ: "http", addr: strings.TrimPrefix(proxy.URL, "http://")}
-	if _, tier, ok := cm.check(context.Background(), "1.2.3.4", job); !ok || tier != "" {
-		t.Fatalf("owned deep check failed or invented anonymity tier: ok=%v tier=%q", ok, tier)
+	if _, tier, ok, q := cm.check(context.Background(), "1.2.3.4", job); !ok || tier != "" || q != "" {
+		t.Fatalf("owned deep check failed or invented anonymity tier: ok=%v tier=%q quarantine=%q", ok, tier, q)
 	}
-	if _, _, ok := cm.check(context.Background(), "9.9.9.9", job); ok {
+	if _, _, ok, _ := cm.check(context.Background(), "9.9.9.9", job); ok {
 		t.Fatal("accepted own IP as anonymous")
 	}
 	if trapCalls.Load() != 0 {

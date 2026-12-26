@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"proxymachine/checker"
@@ -31,7 +32,25 @@ func setupOwnedChecks(ctx context.Context, cfg *config.Config, manager *checker.
 			}
 			return nil, err
 		}
-		log.Printf("checker: owned signed HTTPS checks enabled (deep=%t; no public validation/canary fallback; anonymity tier unknown)", cfg.CheckServiceDeep)
+		if cfg.CheckSignedHoneypot {
+			// Derive the plaintext (http) descriptor of the SAME signed service by swapping the
+			// scheme (same host, path and signing-key fragment). The owned service serves the
+			// identical signed /probe over plaintext, so this arms the honeypot/anonymity gate:
+			// each candidate is probed over plaintext HTTP through the proxy and must return a
+			// validly-signed fresh Observation, which a content-substituting exit cannot forge.
+			// Requires the tunnel to also expose the service over plaintext http (port 80) to the
+			// same backend; if it does not, the plaintext leg is inconclusive and nothing is
+			// served — pass -checkSignedHoneypot=false to fall back to HTTPS-only owned checks.
+			if plain, ok := strings.CutPrefix(descriptor, "https://"); ok {
+				if err := manager.UseOwnedPlaintext("http://" + plain); err != nil {
+					if tunnel != nil {
+						tunnel.Close()
+					}
+					return nil, fmt.Errorf("arm signed plaintext honeypot gate: %w", err)
+				}
+			}
+		}
+		log.Printf("checker: owned signed checks enabled (deep=%t, signedHoneypotGate=%t; no public validation/canary fallback)", cfg.CheckServiceDeep, cfg.CheckSignedHoneypot)
 	}
 	return tunnel, nil
 }

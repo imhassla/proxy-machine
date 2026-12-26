@@ -11,6 +11,7 @@
   "checkViaXrok": false,
   "checkServiceURL": "",
   "checkServiceDeep": false,
+  "checkSignedHoneypot": true,
   "checkServiceCA": "",
   "xrokBinary": "xrok",
   "xrokConfig": "",

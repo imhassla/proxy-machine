@@ -94,6 +94,10 @@ On a machine where xrok is already installed and configured:
 
 # Also require a 64 KiB POST integrity check and a WebSocket exchange:
 ./proxymachine --dbPath owned-checks.db --checkViaXrok --checkServiceDeep --geo=false
+
+# The signed plaintext honeypot/anonymity gate is ON by default (requires the tunnel to
+# also expose plaintext http/port 80); turn it off for HTTPS-only owned checks:
+./proxymachine --dbPath owned-checks.db --checkViaXrok --checkSignedHoneypot=false --geo=false
 ```
 
 ProxyMachine resolves `xrok` on PATH and reads `$XROK_CONFIG`, otherwise
@@ -152,11 +156,42 @@ owned target can prune proxies that work for other ports. `/stats` reports
 
 The service trusts current xrok's loopback-delivered `X-Real-IP` as the visitor peer,
 retains any earlier X-Forwarded-For chain for leak detection, and removes metadata
-added by xrok. Missing valid origin metadata fails readiness. Because the visitor
-path is encrypted, it cannot classify plaintext forwarding anonymity: accepted
-proxies keep an **unknown** anonymity tier, rather than being labeled elite. This
-mode does not test plaintext HTTP injection, UDP, ICMP or QUIC. SOCKS5 UDP ASSOCIATE
+added by xrok. Missing valid origin metadata fails readiness. SOCKS5 UDP ASSOCIATE
 continues to obey `--udpMode` independently of the TCP checker.
+
+### Signed plaintext honeypot gate and permanent quarantine
+
+Relaying TLS faithfully is not enough: certain malicious exits (observed on some Tor
+exit nodes) pass the HTTPS/443 leg but **substitute content for plaintext HTTP** — e.g.
+echoing a `$_SERVER` dump — which poisons plaintext fetches and defeats a fixed public
+canary. `--checkSignedHoneypot` (default **on** whenever an owned service is configured)
+closes this by additionally probing each candidate over **plaintext HTTP through the
+proxy** against the same Ed25519-signed service. The correct answer is a signature over a
+fresh nonce, which a content-substituting exit cannot forge:
+
+- A validly-signed fresh Observation ⇒ the proxy relayed plaintext faithfully. Its
+  anonymity tier (elite / anonymous / transparent) is now classified from THAT plaintext
+  Observation's forwarding headers — authoritative, unlike the encrypted-only path.
+- An HTTP 200 whose body is not a validly-signed fresh Observation (substituted/reflected
+  body, bad/missing signature, nonce/digest mismatch) ⇒ **honeypot** ⇒ **permanent
+  quarantine**.
+- A transparent proxy that leaks the checker's egress IP (in the Observation origin or a
+  revealing header) ⇒ **permanent quarantine** (leaking).
+- Any other plaintext failure (the proxy cannot carry plaintext to the service) is
+  *inconclusive*: integrity is not positively confirmed, so the proxy is **not served**,
+  but it is not quarantined.
+
+A quarantined proxy is evicted from its pool, excluded from every API/relay response
+(`GetProxiesByType`/`GetProxyRows`), refused by the store path, and never re-tested or
+re-added by harvesting/discovery. Quarantine is **forever** — no TTL, never pruned by
+retention. The `_quarantine` table persists it across restarts.
+
+The plaintext leg requires the owned service to be reachable over **plaintext http (port
+80)** to the same backend as the HTTPS tunnel (the service serves the identical signed
+`/probe` over http; the descriptor is derived by scheme-swap). If your tunnel fronts only
+443, pass `--checkSignedHoneypot=false` to fall back to the prior HTTPS-only owned checks,
+in which accepted proxies keep an **unknown** anonymity tier. This gate does not test UDP,
+ICMP or QUIC.
 
 ## Stable proxy routes and diagnostics
 

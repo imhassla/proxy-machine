@@ -22,11 +22,19 @@ type Config struct {
 	CheckServiceURL  string // Signed descriptor of an already running owned service.
 	CheckServiceCA   string // Optional CA bundle for the owned HTTPS endpoint.
 	CheckServiceDeep bool   // Also require POST integrity and WebSocket checks.
-	XrokBinary       string
-	XrokConfig       string
-	MaxCandidates    int // Maximum new candidates admitted per harvest cycle; zero disables the cap.
-	Workers          int
-	Timeout          time.Duration
+	// CheckSignedHoneypot arms the signed PLAINTEXT integrity + anonymity gate on the owned
+	// path: each candidate is additionally probed over plaintext HTTP through the proxy against
+	// the owned Ed25519-signed service. A response that is not a validly-signed fresh
+	// Observation = the proxy tampered with plaintext = honeypot (permanent quarantine). Only
+	// takes effect when an owned service is configured (checkViaXrok or checkServiceURL);
+	// requires the owned service to also be reachable over plaintext http (see check_service.go).
+	// Default true. Set false to fall back to HTTPS-only owned checks (prior behaviour).
+	CheckSignedHoneypot bool
+	XrokBinary          string
+	XrokConfig          string
+	MaxCandidates       int // Maximum new candidates admitted per harvest cycle; zero disables the cap.
+	Workers             int
+	Timeout             time.Duration
 	// ConnectTimeout bounds just the TCP connect (+ SOCKS handshake) to a candidate proxy,
 	// separately from Timeout (the whole per-proxy validation). A short connect timeout lets
 	// dead proxies fail fast so a sweep converges, while a slow-but-alive proxy still gets
@@ -127,6 +135,7 @@ type Config struct {
 func Load(args []string) (*Config, error) {
 	cfg := &Config{
 		XrokBinary:             "xrok",
+		CheckSignedHoneypot:    true,
 		Workers:                50,
 		MaxCandidates:          10000,
 		Timeout:                30 * time.Second,
@@ -163,10 +172,11 @@ func Load(args []string) (*Config, error) {
 	var dbPath, relayAddr, apiAddr, socksAddr, proxyUser, proxyPass, stickyHeader, sourcesArg, honeypotArg, geoArg, discoverArg, discoverScanArg, discoverGapFillArg string
 
 	fs := flag.NewFlagSet("config", flag.ContinueOnError)
-	var ownedXrok, ownedDeep bool
+	var ownedXrok, ownedDeep, ownedSignedHoneypot bool
 	var ownedURL, ownedCA, xrokBin, xrokConfig string
 	fs.BoolVar(&ownedXrok, "checkViaXrok", false, "Check through an owned service started with the installed configured xrok")
 	fs.BoolVar(&ownedDeep, "checkServiceDeep", false, "Require owned-service POST integrity and WebSocket in addition to GET")
+	fs.BoolVar(&ownedSignedHoneypot, "checkSignedHoneypot", true, "Arm the signed plaintext honeypot/anonymity gate on the owned path (quarantines plaintext-tampering exits); only active with an owned service")
 	fs.StringVar(&ownedURL, "checkServiceURL", "", "Owned check-service descriptor (HTTPS URL with signing-key fragment)")
 	fs.StringVar(&ownedCA, "checkServiceCA", "", "Optional CA bundle for the owned HTTPS endpoint")
 	fs.StringVar(&xrokBin, "xrokBinary", "xrok", "Installed xrok executable")
@@ -220,6 +230,8 @@ func Load(args []string) (*Config, error) {
 			cfg.CheckViaXrok = ownedXrok
 		case "checkServiceDeep":
 			cfg.CheckServiceDeep = ownedDeep
+		case "checkSignedHoneypot":
+			cfg.CheckSignedHoneypot = ownedSignedHoneypot
 		case "checkServiceURL":
 			cfg.CheckServiceURL = ownedURL
 		case "checkServiceCA":
@@ -371,34 +383,35 @@ func loadFile(path string, cfg *Config) error {
 }
 
 type fileConfig struct {
-	CheckViaXrok       *bool     `json:"checkViaXrok"`
-	CheckServiceURL    *string   `json:"checkServiceURL"`
-	CheckServiceCA     *string   `json:"checkServiceCA"`
-	CheckServiceDeep   *bool     `json:"checkServiceDeep"`
-	XrokBinary         *string   `json:"xrokBinary"`
-	XrokConfig         *string   `json:"xrokConfig"`
-	MaxCandidates      *int      `json:"maxCandidates"`
-	Workers            *int      `json:"workers"`
-	Timeout            *string   `json:"timeout"`
-	ConnectTimeout     *string   `json:"connectTimeout"`
-	DBPath             *string   `json:"dbPath"`
-	CheckInterval      *string   `json:"checkInterval"`
-	MaxProxyAge        *string   `json:"maxProxyAge"`
-	MaxRecheckInterval *string   `json:"maxRecheckInterval"`
-	RelayAddr          *string   `json:"relayAddr"`
-	APIAddr            *string   `json:"apiAddr"`
-	SocksAddr          *string   `json:"socksAddr"`
-	MaxFailover        *int      `json:"maxFailover"`
-	ChainLength        *int      `json:"chainLength"`
-	UDPMode            *string   `json:"udpMode"`
-	SelectionPolicy    *string   `json:"selectionPolicy"`
-	StickyHeader       *string   `json:"stickyHeader"`
-	StickyTTL          *string   `json:"stickyTTL"`
-	Sources            *[]string `json:"sources"`
-	HoneypotCheck      *bool     `json:"honeypotCheck"`
-	GeoLookup          *bool     `json:"geoLookup"`
-	ProxyUser          *string   `json:"proxyUser"`
-	ProxyPass          *string   `json:"proxyPass"`
+	CheckViaXrok        *bool     `json:"checkViaXrok"`
+	CheckServiceURL     *string   `json:"checkServiceURL"`
+	CheckServiceCA      *string   `json:"checkServiceCA"`
+	CheckServiceDeep    *bool     `json:"checkServiceDeep"`
+	CheckSignedHoneypot *bool     `json:"checkSignedHoneypot"`
+	XrokBinary          *string   `json:"xrokBinary"`
+	XrokConfig          *string   `json:"xrokConfig"`
+	MaxCandidates       *int      `json:"maxCandidates"`
+	Workers             *int      `json:"workers"`
+	Timeout             *string   `json:"timeout"`
+	ConnectTimeout      *string   `json:"connectTimeout"`
+	DBPath              *string   `json:"dbPath"`
+	CheckInterval       *string   `json:"checkInterval"`
+	MaxProxyAge         *string   `json:"maxProxyAge"`
+	MaxRecheckInterval  *string   `json:"maxRecheckInterval"`
+	RelayAddr           *string   `json:"relayAddr"`
+	APIAddr             *string   `json:"apiAddr"`
+	SocksAddr           *string   `json:"socksAddr"`
+	MaxFailover         *int      `json:"maxFailover"`
+	ChainLength         *int      `json:"chainLength"`
+	UDPMode             *string   `json:"udpMode"`
+	SelectionPolicy     *string   `json:"selectionPolicy"`
+	StickyHeader        *string   `json:"stickyHeader"`
+	StickyTTL           *string   `json:"stickyTTL"`
+	Sources             *[]string `json:"sources"`
+	HoneypotCheck       *bool     `json:"honeypotCheck"`
+	GeoLookup           *bool     `json:"geoLookup"`
+	ProxyUser           *string   `json:"proxyUser"`
+	ProxyPass           *string   `json:"proxyPass"`
 }
 
 // splitCommaTrim splits a comma-separated list, trimming blanks.
@@ -448,15 +461,18 @@ func loadINI(data []byte, cfg *Config) error {
 		}
 
 		switch key {
-		case "checkviaxrok", "checkservicedeep":
+		case "checkviaxrok", "checkservicedeep", "checksignedhoneypot":
 			b, err := strconv.ParseBool(val)
 			if err != nil {
 				return fmt.Errorf("invalid %s: %w", key, err)
 			}
-			if key == "checkviaxrok" {
+			switch key {
+			case "checkviaxrok":
 				fc.CheckViaXrok = &b
-			} else {
+			case "checkservicedeep":
 				fc.CheckServiceDeep = &b
+			default:
+				fc.CheckSignedHoneypot = &b
 			}
 		case "checkserviceurl":
 			fc.CheckServiceURL = &val
@@ -588,6 +604,9 @@ func applyFileConfig(fc fileConfig, cfg *Config) error {
 	}
 	if fc.CheckServiceDeep != nil {
 		cfg.CheckServiceDeep = *fc.CheckServiceDeep
+	}
+	if fc.CheckSignedHoneypot != nil {
+		cfg.CheckSignedHoneypot = *fc.CheckSignedHoneypot
 	}
 	if fc.XrokBinary != nil {
 		cfg.XrokBinary = *fc.XrokBinary

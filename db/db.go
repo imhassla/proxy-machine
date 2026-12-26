@@ -93,6 +93,11 @@ func (d *DB) Init() error {
 		// already present (new tables above) — that's expected, so ignore it.
 		_, _ = d.conn.Exec(fmt.Sprintf("ALTER TABLE %s ADD COLUMN anon TEXT DEFAULT ''", table))
 	}
+	// Permanent honeypot/tamper/leak quarantine. Created here so every startup (and any
+	// pre-existing DB file) has it before GetProxiesByType/GetProxyRows reference it.
+	if err := d.ensureQuarantineTable(); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -106,6 +111,13 @@ func (d *DB) StoreProxy(proxyType string, proxy string, responseTime float64, la
 func (d *DB) StoreProxyTier(proxyType string, proxy string, responseTime float64, lastChecked, anon string) error {
 	if err := validateProxyType(proxyType); err != nil {
 		return err
+	}
+	// Refuse to (re)admit a permanently-quarantined proxy (honeypot/tamper/leak). Silent
+	// no-op (not an error) so a concurrent worker racing a just-quarantined proxy doesn't
+	// spam the log; the quarantine gate upstream already drops it. A lookup error (e.g. the
+	// table somehow absent) fails open to preserve the pre-feature store behavior.
+	if q, err := d.IsQuarantined(proxyType, proxy); err == nil && q {
+		return nil
 	}
 	stmt := fmt.Sprintf(
 		`INSERT OR REPLACE INTO %s (proxy, response_time, last_checked, anon) VALUES (?, ?, ?, ?)`,
@@ -138,24 +150,32 @@ func (d *DB) EnsureDiscoveredTable() error {
 }
 
 // ProxyExists reports whether the given (type, proxy) is already stored — used by discovery to
-// tell a NET-NEW proxy from one the pipeline already had.
+// tell a NET-NEW proxy from one the pipeline already had. A permanently-quarantined proxy also
+// counts as "exists" so discovery treats it as known and never re-adds or re-tests it.
 func (d *DB) ProxyExists(proxyType, proxy string) (bool, error) {
 	if err := validateProxyType(proxyType); err != nil {
 		return false, err
 	}
-	var one int
-	err := d.conn.QueryRow(fmt.Sprintf("SELECT 1 FROM %s WHERE proxy = ? LIMIT 1", proxyType), proxy).Scan(&one)
+	var exists int
+	err := d.conn.QueryRow(
+		fmt.Sprintf("SELECT EXISTS(SELECT 1 FROM %s WHERE proxy = ?) OR EXISTS(SELECT 1 FROM _quarantine WHERE typ = ? AND proxy = ?)", proxyType),
+		proxy, proxyType, proxy,
+	).Scan(&exists)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("proxy exists %s: %w", proxyType, err)
 	}
-	return true, nil
+	return exists != 0, nil
 }
 
 // RecordDiscovered marks a (type, proxy) as first found by neighbor discovery (idempotent).
+// A quarantined proxy is never recorded (it must never appear in attribution or be re-added).
 func (d *DB) RecordDiscovered(proxyType, proxy, firstSeen string) error {
+	if q, err := d.IsQuarantined(proxyType, proxy); err == nil && q {
+		return nil
+	}
 	if err := d.EnsureDiscoveredTable(); err != nil {
 		return err
 	}
@@ -219,7 +239,8 @@ func (d *DB) GetProxiesByType(proxyType string) ([]string, error) {
 	if err := validateProxyType(proxyType); err != nil {
 		return nil, err
 	}
-	rows, err := d.conn.Query(fmt.Sprintf("SELECT proxy FROM %s", proxyType))
+	// Exclude permanently-quarantined proxies from everything served (API, relay cache).
+	rows, err := d.conn.Query(fmt.Sprintf("SELECT proxy FROM %s WHERE proxy NOT IN (SELECT proxy FROM _quarantine WHERE typ = ?)", proxyType), proxyType)
 	if err != nil {
 		return nil, fmt.Errorf("select proxies from %s: %w", proxyType, err)
 	}
@@ -270,7 +291,8 @@ func (d *DB) GetProxyRows(proxyType string) ([]ProxyRow, error) {
 	if err := validateProxyType(proxyType); err != nil {
 		return nil, err
 	}
-	rows, err := d.conn.Query(fmt.Sprintf("SELECT proxy, response_time, last_checked, anon FROM %s ORDER BY response_time ASC", proxyType))
+	// Exclude permanently-quarantined proxies (same policy as GetProxiesByType).
+	rows, err := d.conn.Query(fmt.Sprintf("SELECT proxy, response_time, last_checked, anon FROM %s WHERE proxy NOT IN (SELECT proxy FROM _quarantine WHERE typ = ?) ORDER BY response_time ASC", proxyType), proxyType)
 	if err != nil {
 		return nil, fmt.Errorf("select rows from %s: %w", proxyType, err)
 	}

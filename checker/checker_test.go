@@ -475,18 +475,19 @@ func TestHoneypotClean(t *testing.T) {
 
 	ctx := context.Background()
 	c := &http.Client{Timeout: 3 * time.Second}
-	if !honeypotClean(ctx, c, []canary{{cleanIP.URL, isPlainIP}}) {
-		t.Error("clean IP echo flagged as tampered")
+	if clean, confirmed := honeypotClean(ctx, c, []canary{{cleanIP.URL, isPlainIP}}); !clean || !confirmed {
+		t.Errorf("clean IP echo: clean=%v confirmed=%v, want true/true", clean, confirmed)
 	}
-	if honeypotClean(ctx, c, []canary{{inject.URL, isPlainIP}}) {
-		t.Error("captive-portal/HTML injection NOT detected")
+	if clean, confirmed := honeypotClean(ctx, c, []canary{{inject.URL, isPlainIP}}); clean || !confirmed {
+		t.Errorf("captive-portal/HTML injection: clean=%v confirmed=%v, want false/true (tamper, confirmed)", clean, confirmed)
 	}
 	// A non-responsive canary is skipped; the next responsive one decides.
-	if honeypotClean(ctx, c, []canary{{down.URL, isPlainIP}, {inject.URL, isPlainIP}}) {
+	if clean, _ := honeypotClean(ctx, c, []canary{{down.URL, isPlainIP}, {inject.URL, isPlainIP}}); clean {
 		t.Error("failover to the injecting canary should still detect tampering")
 	}
-	// All canaries down → don't penalize.
-	if !honeypotClean(ctx, c, []canary{{down.URL, isPlainIP}}) {
-		t.Error("all-unreachable canaries must not be treated as tampering")
+	// All canaries down → NOT tampered (clean=true, non-breaking default) but NOT positively
+	// confirmed (confirmed=false): "unknown/not-confirmed", not silently proven clean.
+	if clean, confirmed := honeypotClean(ctx, c, []canary{{down.URL, isPlainIP}}); !clean || confirmed {
+		t.Errorf("all-unreachable canaries: clean=%v confirmed=%v, want true/false (unconfirmed)", clean, confirmed)
 	}
 }
