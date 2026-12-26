@@ -2,11 +2,15 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"log"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"proxymachine/checker"
 	"proxymachine/config"
@@ -96,6 +100,11 @@ func runCheckService(args []string) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// Direct public-listen mode: when BOTH listen addresses are set, serve the signed service
+	// directly on them and skip xrok entirely (host the owned service on a neutral public box).
+	if cfg.ListenHTTPS != "" || cfg.ListenHTTP != "" {
+		return runCheckServiceDirect(ctx, cfg)
+	}
 	opts := checkservice.XrokOptions{Binary: cfg.XrokBinary, Config: cfg.XrokConfig, CAFile: cfg.CheckServiceCA}
 	if cfg.CheckSignedHoneypot {
 		lo, hi, err := config.ParsePortRange(cfg.CheckPlainPortRange)
@@ -124,4 +133,91 @@ func runCheckService(args []string) error {
 		}
 		return fmt.Errorf("owned xrok tunnel exited: %w", t.Err())
 	}
+}
+
+// runCheckServiceDirect serves the owned signed Service directly on a public TLS listener and a
+// plaintext HTTP listener (the honeypot plaintext leg), WITHOUT xrok. Both listeners serve the
+// SAME Service (same signing key, same path), so the two printed descriptors share one pubkey
+// and path and differ only in scheme/port — satisfying the checker's requirement that the
+// plaintext key equals the https key. The signing key is persisted (-signingKeyFile) so a
+// restart keeps the SAME descriptors and a pinned checker config stays valid.
+func runCheckServiceDirect(ctx context.Context, cfg *config.Config) error {
+	if cfg.ListenHTTPS == "" || cfg.ListenHTTP == "" {
+		return fmt.Errorf("direct check-service requires BOTH -listenHTTPS and -listenHTTP")
+	}
+	if cfg.AdvertiseHost == "" {
+		return fmt.Errorf("direct check-service requires -advertiseHost (the host/IP proxies will reach)")
+	}
+	if cfg.TLSCert == "" || cfg.TLSKey == "" {
+		return fmt.Errorf("direct check-service requires -tlsCert and -tlsKey for the HTTPS listener")
+	}
+	if cfg.SigningKeyFile == "" {
+		return fmt.Errorf("direct check-service requires -signingKeyFile (persists the signing key for stable descriptors)")
+	}
+
+	s, err := checkservice.NewFromKeyFile(cfg.SigningKeyFile)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+
+	cert, err := tls.LoadX509KeyPair(cfg.TLSCert, cfg.TLSKey)
+	if err != nil {
+		return fmt.Errorf("load TLS cert/key: %w", err)
+	}
+
+	// Bind both listeners before printing, so a bind/cert error fails loudly instead of
+	// advertising descriptors for a service that never came up.
+	httpsLn, err := net.Listen("tcp", cfg.ListenHTTPS)
+	if err != nil {
+		return fmt.Errorf("listen HTTPS %s: %w", cfg.ListenHTTPS, err)
+	}
+	httpLn, err := net.Listen("tcp", cfg.ListenHTTP)
+	if err != nil {
+		_ = httpsLn.Close()
+		return fmt.Errorf("listen HTTP %s: %w", cfg.ListenHTTP, err)
+	}
+
+	_, httpsPort, _ := net.SplitHostPort(httpsLn.Addr().String())
+	_, httpPort, _ := net.SplitHostPort(httpLn.Addr().String())
+	fmt.Println(s.Descriptor(descriptorBase("https", cfg.AdvertiseHost, httpsPort, "443")))
+	fmt.Println(s.Descriptor(descriptorBase("http", cfg.AdvertiseHost, httpPort, "80")))
+
+	httpsSrv := &http.Server{Handler: s, TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 10 * time.Second, MaxHeaderBytes: 16 << 10}
+	httpSrv := &http.Server{Handler: s, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 10 * time.Second, MaxHeaderBytes: 16 << 10}
+
+	errc := make(chan error, 2)
+	go func() { errc <- httpsSrv.ServeTLS(httpsLn, "", "") }()
+	go func() { errc <- httpSrv.Serve(httpLn) }()
+
+	shutdown := func() {
+		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpsSrv.Shutdown(sctx)
+		_ = httpSrv.Shutdown(sctx)
+	}
+
+	select {
+	case <-ctx.Done():
+		shutdown()
+		return nil
+	case err := <-errc:
+		shutdown()
+		if err != nil && err != http.ErrServerClosed {
+			return fmt.Errorf("check-service listener exited: %w", err)
+		}
+		return nil
+	}
+}
+
+// descriptorBase builds "scheme://host[:port]", omitting the port when it is the scheme's
+// default, and bracketing an IPv6 advertise host.
+func descriptorBase(scheme, host, port, defaultPort string) string {
+	if port == "" || port == defaultPort {
+		if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+			return scheme + "://[" + host + "]"
+		}
+		return scheme + "://" + host
+	}
+	return scheme + "://" + net.JoinHostPort(host, port)
 }

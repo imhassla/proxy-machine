@@ -1,13 +1,24 @@
 package main
 
 import (
+	"bufio"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
+	"encoding/pem"
 	"fmt"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +27,7 @@ import (
 	"proxymachine/checker"
 	"proxymachine/config"
 	"proxymachine/db"
+	"proxymachine/pkg/checkservice"
 	"proxymachine/pkg/relay"
 )
 
@@ -166,4 +178,166 @@ func waitReady(t *testing.T, healthURL string) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("server at %s not ready", healthURL)
+}
+
+// writeSelfSignedIPCert generates a self-signed cert whose SAN includes the given IP, writing
+// cert PEM to certFile and caFile (the cert is its own root for pinning) and the EC key to
+// keyFile. Mirrors how httptest's auto-cert carries IP SANs, so a bare-IP descriptor host
+// verifies against the pinned CA without InsecureSkipVerify.
+func writeSelfSignedIPCert(t *testing.T, certFile, keyFile, caFile, ip string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "pm-check-test"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		IPAddresses:           []net.IP{net.ParseIP(ip)},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &tmpl, &tmpl, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	for f, b := range map[string][]byte{certFile: certPEM, caFile: certPEM, keyFile: keyPEM} {
+		if err := os.WriteFile(f, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// TestCheckServiceDirectListen exercises the direct public-listen mode: it serves the owned
+// signed Service on ephemeral loopback HTTPS+HTTP listeners (no xrok) with a self-signed IP-SAN
+// cert and a persisted signing key, and asserts (a) both printed descriptors share one pubkey
+// and path, (b) a CA-pinned Client from each descriptor gets a valid signed Observation (IP-SAN
+// verification over bare-IP host, no InsecureSkipVerify), (c) reloading the same signingKeyFile
+// yields the same pubkey+path (stable descriptors across restarts).
+func TestCheckServiceDirectListen(t *testing.T) {
+	dir := t.TempDir()
+	certFile := filepath.Join(dir, "cert.pem")
+	keyFile := filepath.Join(dir, "key.pem")
+	caFile := filepath.Join(dir, "ca.pem")
+	signingKeyFile := filepath.Join(dir, "signing.key")
+	writeSelfSignedIPCert(t, certFile, keyFile, caFile, "127.0.0.1")
+
+	cfg := &config.Config{
+		ListenHTTPS:    "127.0.0.1:0",
+		ListenHTTP:     "127.0.0.1:0",
+		AdvertiseHost:  "127.0.0.1",
+		TLSCert:        certFile,
+		TLSKey:         keyFile,
+		SigningKeyFile: signingKeyFile,
+		Timeout:        3 * time.Second,
+		ConnectTimeout: time.Second,
+	}
+
+	// Capture stdout to read the two printed descriptors.
+	origStdout := os.Stdout
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = pw
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- runCheckServiceDirect(ctx, cfg) }()
+	br := bufio.NewReader(pr)
+	httpsDesc, err := br.ReadString('\n')
+	if err != nil {
+		os.Stdout = origStdout
+		cancel()
+		t.Fatalf("read https descriptor: %v", err)
+	}
+	httpDesc, err := br.ReadString('\n')
+	os.Stdout = origStdout
+	if err != nil {
+		cancel()
+		t.Fatalf("read http descriptor: %v", err)
+	}
+	t.Cleanup(func() { cancel(); <-done; _ = pw.Close(); _ = pr.Close() })
+	httpsDesc = strings.TrimSpace(httpsDesc)
+	httpDesc = strings.TrimSpace(httpDesc)
+
+	// (a) same pubkey + same path; differ only in scheme/port.
+	httpsBase, httpsKey, _ := strings.Cut(httpsDesc, "#")
+	httpBase, httpKey, _ := strings.Cut(httpDesc, "#")
+	if httpsKey == "" || httpsKey != httpKey {
+		t.Fatalf("descriptors do not share a pubkey: https=%q http=%q", httpsDesc, httpDesc)
+	}
+	hu, err := url.Parse(httpsBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pu, err := url.Parse(httpBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hu.Path != pu.Path || hu.Path == "" {
+		t.Fatalf("descriptors do not share a path: https=%q http=%q", hu.Path, pu.Path)
+	}
+	if hu.Scheme != "https" || pu.Scheme != "http" {
+		t.Fatalf("unexpected schemes: https=%q http=%q", hu.Scheme, pu.Scheme)
+	}
+
+	// (b) a CA-pinned client from each descriptor gets a valid signed Observation. The HTTPS
+	// client proves bare-IP-host verification against the pinned self-signed IP-SAN cert.
+	c, err := checkservice.NewClient(httpsDesc, caFile, 3*time.Second)
+	if err != nil {
+		t.Fatalf("NewClient(https): %v", err)
+	}
+	if _, err := c.Probe(ctx, "", time.Second, false); err != nil {
+		t.Fatalf("HTTPS probe against CA-pinned IP-SAN cert failed: %v", err)
+	}
+	if err := c.SetPlaintextDescriptor(httpDesc); err != nil {
+		t.Fatalf("SetPlaintextDescriptor: %v", err)
+	}
+	if _, err := c.ProbePlaintext(ctx, "", time.Second); err != nil {
+		t.Fatalf("plaintext probe failed: %v", err)
+	}
+
+	// (c) reloading the same signing key file yields the same pubkey + path (stable descriptors).
+	s1, err := checkservice.NewFromKeyFile(signingKeyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := checkservice.NewFromKeyFile(signingKeyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s1.Descriptor("https://x") != s2.Descriptor("https://x") {
+		t.Fatalf("signing key reload changed the descriptor: %q vs %q", s1.Descriptor("https://x"), s2.Descriptor("https://x"))
+	}
+	// And it must match the live service's descriptor (same key file).
+	if s1.Descriptor("https://x") != "https://x"+hu.Path+"#"+httpsKey {
+		t.Fatalf("reloaded descriptor %q does not match served %q", s1.Descriptor("https://x"), "https://x"+hu.Path+"#"+httpsKey)
+	}
+}
+
+// TestDescriptorBasePortOmission checks the scheme-default port is omitted and an IPv6 host is
+// bracketed.
+func TestDescriptorBasePortOmission(t *testing.T) {
+	for _, tc := range []struct{ scheme, host, port, def, want string }{
+		{"https", "175.41.174.100", "443", "443", "https://175.41.174.100"},
+		{"http", "175.41.174.100", "80", "80", "http://175.41.174.100"},
+		{"https", "175.41.174.100", "8443", "443", "https://175.41.174.100:8443"},
+		{"http", "175.41.174.100", "8080", "80", "http://175.41.174.100:8080"},
+		{"https", "2001:db8::1", "443", "443", "https://[2001:db8::1]"},
+		{"https", "2001:db8::1", "8443", "443", "https://[2001:db8::1]:8443"},
+	} {
+		if got := descriptorBase(tc.scheme, tc.host, tc.port, tc.def); got != tc.want {
+			t.Errorf("descriptorBase(%q,%q,%q,%q) = %q, want %q", tc.scheme, tc.host, tc.port, tc.def, got, tc.want)
+		}
+	}
 }

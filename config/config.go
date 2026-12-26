@@ -44,9 +44,19 @@ type Config struct {
 	CheckPlainPortRange string
 	XrokBinary          string
 	XrokConfig          string
-	MaxCandidates       int // Maximum new candidates admitted per harvest cycle; zero disables the cap.
-	Workers             int
-	Timeout             time.Duration
+	// Direct public-listen check-service mode (used by the `check-service` subcommand only).
+	// When BOTH ListenHTTPS and ListenHTTP are set, the service is served directly on those
+	// listeners and xrok is NOT started — for hosting the owned signed service on a neutral box
+	// so checked proxies relay to a generic public IP rather than through an xrok tunnel.
+	ListenHTTPS    string // TLS listen address for the signed service, e.g. ":443".
+	ListenHTTP     string // Plaintext HTTP listen address (the honeypot plaintext leg), e.g. ":80".
+	AdvertiseHost  string // Host/IP placed in the printed descriptors (what proxies reach).
+	TLSCert        string // Certificate file for the HTTPS listener (SAN should include AdvertiseHost).
+	TLSKey         string // Private key file for the HTTPS listener.
+	SigningKeyFile string // Ed25519 signing keypair file: generated+saved if absent, loaded if present.
+	MaxCandidates  int    // Maximum new candidates admitted per harvest cycle; zero disables the cap.
+	Workers        int
+	Timeout        time.Duration
 	// ConnectTimeout bounds just the TCP connect (+ SOCKS handshake) to a candidate proxy,
 	// separately from Timeout (the whole per-proxy validation). A short connect timeout lets
 	// dead proxies fail fast so a sweep converges, while a slow-but-alive proxy still gets
@@ -194,6 +204,13 @@ func Load(args []string) (*Config, error) {
 	var ownedPlainURL, plainPortRange string
 	fs.StringVar(&ownedPlainURL, "checkServicePlainURL", "", "Plaintext (http) owned check-service descriptor for the split checkServiceURL case (raw-TCP endpoint; ignored with checkViaXrok)")
 	fs.StringVar(&plainPortRange, "checkPlainPortRange", "", "Public remote-port range for the xrok raw-TCP plaintext passthrough (default 9000-9019)")
+	var listenHTTPS, listenHTTP, advertiseHost, tlsCert, tlsKey, signingKeyFile string
+	fs.StringVar(&listenHTTPS, "listenHTTPS", "", "check-service: serve the signed service over TLS at this address (e.g. :443); with -listenHTTP, skips xrok")
+	fs.StringVar(&listenHTTP, "listenHTTP", "", "check-service: serve the SAME signed service over plaintext HTTP at this address (e.g. :80; the honeypot plaintext leg)")
+	fs.StringVar(&advertiseHost, "advertiseHost", "", "check-service: host/IP placed in the printed descriptors (what proxies reach, e.g. 175.41.174.100)")
+	fs.StringVar(&tlsCert, "tlsCert", "", "check-service: certificate file for the -listenHTTPS listener")
+	fs.StringVar(&tlsKey, "tlsKey", "", "check-service: private key file for the -listenHTTPS listener")
+	fs.StringVar(&signingKeyFile, "signingKeyFile", "", "check-service: Ed25519 signing-key file (generated+saved if absent, loaded if present) for stable descriptors across restarts")
 	fs.StringVar(&ownedCA, "checkServiceCA", "", "Optional CA bundle for the owned HTTPS endpoint")
 	fs.StringVar(&xrokBin, "xrokBinary", "xrok", "Installed xrok executable")
 	fs.StringVar(&xrokConfig, "xrokConfig", "", "Existing xrok profile (default XROK_CONFIG or ~/.xrok/config.yaml)")
@@ -261,6 +278,18 @@ func Load(args []string) (*Config, error) {
 			cfg.XrokBinary = xrokBin
 		case "xrokConfig":
 			cfg.XrokConfig = xrokConfig
+		case "listenHTTPS":
+			cfg.ListenHTTPS = listenHTTPS
+		case "listenHTTP":
+			cfg.ListenHTTP = listenHTTP
+		case "advertiseHost":
+			cfg.AdvertiseHost = advertiseHost
+		case "tlsCert":
+			cfg.TLSCert = tlsCert
+		case "tlsKey":
+			cfg.TLSKey = tlsKey
+		case "signingKeyFile":
+			cfg.SigningKeyFile = signingKeyFile
 		}
 	})
 	if cfg.CheckViaXrok && cfg.CheckServiceURL != "" {
@@ -419,6 +448,12 @@ type fileConfig struct {
 	CheckPlainPortRange  *string   `json:"checkPlainPortRange"`
 	XrokBinary           *string   `json:"xrokBinary"`
 	XrokConfig           *string   `json:"xrokConfig"`
+	ListenHTTPS          *string   `json:"listenHTTPS"`
+	ListenHTTP           *string   `json:"listenHTTP"`
+	AdvertiseHost        *string   `json:"advertiseHost"`
+	TLSCert              *string   `json:"tlsCert"`
+	TLSKey               *string   `json:"tlsKey"`
+	SigningKeyFile       *string   `json:"signingKeyFile"`
 	MaxCandidates        *int      `json:"maxCandidates"`
 	Workers              *int      `json:"workers"`
 	Timeout              *string   `json:"timeout"`
@@ -515,6 +550,18 @@ func loadINI(data []byte, cfg *Config) error {
 			fc.XrokBinary = &val
 		case "xrokconfig":
 			fc.XrokConfig = &val
+		case "listenhttps":
+			fc.ListenHTTPS = &val
+		case "listenhttp":
+			fc.ListenHTTP = &val
+		case "advertisehost":
+			fc.AdvertiseHost = &val
+		case "tlscert":
+			fc.TLSCert = &val
+		case "tlskey":
+			fc.TLSKey = &val
+		case "signingkeyfile":
+			fc.SigningKeyFile = &val
 		case "maxcandidates":
 			v, err := strconv.Atoi(val)
 			if err != nil {
@@ -653,6 +700,24 @@ func applyFileConfig(fc fileConfig, cfg *Config) error {
 	}
 	if fc.XrokConfig != nil {
 		cfg.XrokConfig = *fc.XrokConfig
+	}
+	if fc.ListenHTTPS != nil {
+		cfg.ListenHTTPS = *fc.ListenHTTPS
+	}
+	if fc.ListenHTTP != nil {
+		cfg.ListenHTTP = *fc.ListenHTTP
+	}
+	if fc.AdvertiseHost != nil {
+		cfg.AdvertiseHost = *fc.AdvertiseHost
+	}
+	if fc.TLSCert != nil {
+		cfg.TLSCert = *fc.TLSCert
+	}
+	if fc.TLSKey != nil {
+		cfg.TLSKey = *fc.TLSKey
+	}
+	if fc.SigningKeyFile != nil {
+		cfg.SigningKeyFile = *fc.SigningKeyFile
 	}
 	if fc.UDPMode != nil {
 		cfg.UDPMode = *fc.UDPMode

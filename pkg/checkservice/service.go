@@ -9,9 +9,11 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -55,6 +57,48 @@ func New() (*Service, error) {
 		return nil, err
 	}
 	return &Service{key: key, path: "/" + hex.EncodeToString(path), connections: make(map[*websocket.Conn]struct{}), slots: make(chan struct{}, 128)}, nil
+}
+
+// NewFromKeyFile loads the Ed25519 signing key from file — generating and saving a new one
+// (0600) if the file does not exist — and derives a STABLE service path from it. This is used
+// by the direct public-listen check-service mode so that restarts keep the SAME descriptor
+// (same host/port, same path, same pubkey) and a pinned checker config stays valid. The path is
+// derived from the private seed (not the public key), so it is not computable from the
+// published descriptor alone.
+func NewFromKeyFile(file string) (*Service, error) {
+	if strings.TrimSpace(file) == "" {
+		return nil, fmt.Errorf("signing key file path is required")
+	}
+	key, err := loadOrCreateKey(file)
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(key.Seed())
+	return &Service{key: key, path: "/" + hex.EncodeToString(sum[:16]), connections: make(map[*websocket.Conn]struct{}), slots: make(chan struct{}, 128)}, nil
+}
+
+// loadOrCreateKey reads a base64-encoded 64-byte Ed25519 private key from file, or generates
+// and persists one (0600) if the file is absent.
+func loadOrCreateKey(file string) (ed25519.PrivateKey, error) {
+	b, err := os.ReadFile(file)
+	if err == nil {
+		dec, derr := base64.StdEncoding.DecodeString(strings.TrimSpace(string(b)))
+		if derr != nil || len(dec) != ed25519.PrivateKeySize {
+			return nil, fmt.Errorf("invalid signing key file %s (want base64 of a 64-byte ed25519 private key)", file)
+		}
+		return ed25519.PrivateKey(dec), nil
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("read signing key file: %w", err)
+	}
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(file, []byte(base64.StdEncoding.EncodeToString(key)+"\n"), 0600); err != nil {
+		return nil, fmt.Errorf("write signing key file: %w", err)
+	}
+	return key, nil
 }
 
 // Close also closes upgraded connections, which http.Server.Shutdown cannot.

@@ -18,6 +18,14 @@
   "xrokBinary": "xrok",
   "xrokConfig": "",
 
+  "_comment_directListen": "check-service direct public-listen mode (neutral box, no xrok): set BOTH listenHTTPS+listenHTTP to serve the signed service directly; proxies then relay to advertiseHost.",
+  "listenHTTPS": "",
+  "listenHTTP": "",
+  "advertiseHost": "",
+  "tlsCert": "",
+  "tlsKey": "",
+  "signingKeyFile": "",
+
   "apiAddr": "127.0.0.1:8000",
   "relayAddr": "127.0.0.1:3333",
   "socksAddr": "127.0.0.1:1080",

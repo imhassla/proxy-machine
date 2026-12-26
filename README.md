@@ -139,6 +139,37 @@ of the appropriate CA bundle. TLS verification is mandatory for both the endpoin
 and HTTPS-to-proxy hop. A self-signed public HTTPS proxy is therefore rejected unless
 its issuer is trusted. There is no insecure verification flag in this mode.
 
+#### Direct public-listen mode (neutral box, no xrok)
+
+To host the owned signed service on a neutral public box (so checked proxies relay to a
+generic public IP, not through an xrok tunnel), give `check-service` BOTH listen addresses.
+xrok is then skipped and the SAME signed service is served on a TLS listener and a plaintext
+HTTP listener (the honeypot plaintext leg). The signing key is persisted so restarts keep the
+same descriptors.
+
+```sh
+# Neutral box (public IP 175.41.174.100, 80/443 open). Supply a cert whose SAN includes the
+# advertise IP. stdout prints the HTTPS descriptor (line 1) and the plaintext descriptor
+# (line 2); they share one pubkey and path, differing only in scheme/port.
+./proxymachine check-service \
+  --listenHTTPS :443 --listenHTTP :80 \
+  --advertiseHost 175.41.174.100 \
+  --tlsCert /etc/pm/cert.pem --tlsKey /etc/pm/key.pem \
+  --signingKeyFile /etc/pm/signing.key
+
+# Checker box: pin the self-signed CA (its cert carries an IP SAN for the advertise IP) and
+# paste both descriptors. No InsecureSkipVerify — bare-IP verification uses the IP SAN.
+./proxymachine --dbPath owned-checks.db \
+  --checkServiceURL 'https://175.41.174.100/<path>#<pubkey>' \
+  --checkServicePlainURL 'http://175.41.174.100/<path>#<pubkey>' \
+  --checkServiceCA /etc/pm/ca.pem --checkSignedHoneypot --geo=false
+```
+
+Both `--listenHTTPS` and `--listenHTTP` are required together; `--advertiseHost`, `--tlsCert`,
+`--tlsKey` and `--signingKeyFile` are required in this mode. The `:443`/`:80` ports are omitted
+from the printed descriptors (any non-default port is kept). SIGTERM/SIGINT gracefully closes
+both listeners.
+
 Each request uses a fresh nonce. The service signs its observed origin, received
 payload digest and request metadata with Ed25519; the descriptor pins its public key.
 GET is always required; `--checkServiceDeep` additionally requires POST and WebSocket
