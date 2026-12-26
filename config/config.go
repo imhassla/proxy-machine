@@ -26,10 +26,22 @@ type Config struct {
 	// path: each candidate is additionally probed over plaintext HTTP through the proxy against
 	// the owned Ed25519-signed service. A response that is not a validly-signed fresh
 	// Observation = the proxy tampered with plaintext = honeypot (permanent quarantine). Only
-	// takes effect when an owned service is configured (checkViaXrok or checkServiceURL);
-	// requires the owned service to also be reachable over plaintext http (see check_service.go).
-	// Default true. Set false to fall back to HTTPS-only owned checks (prior behaviour).
+	// takes effect when an owned service is configured (checkViaXrok or checkServiceURL). With
+	// checkViaXrok the plaintext endpoint is published automatically via an xrok RAW-TCP
+	// passthrough; with checkServiceURL pass the plaintext descriptor explicitly in
+	// CheckServicePlainURL. Default true. Set false to fall back to HTTPS-only owned checks.
 	CheckSignedHoneypot bool
+	// CheckSignedHoneypotSet records whether CheckSignedHoneypot was EXPLICITLY provided (flag
+	// or file). When the plaintext leg cannot be established, an explicit true fails setup
+	// (never silently starve the pool); a default-on true falls back to HTTPS-only with a warning.
+	CheckSignedHoneypotSet bool
+	// CheckServicePlainURL is the plaintext (http://…#pubkey) descriptor of the owned signed
+	// service, for the split checkServiceURL case (the raw-TCP endpoint printed by
+	// `proxymachine check-service`). Ignored with checkViaXrok (derived automatically).
+	CheckServicePlainURL string
+	// CheckPlainPortRange is the inclusive public remote-port range the xrok RAW-TCP plaintext
+	// passthrough may use (the xrok server restricts this; default 9000-9019).
+	CheckPlainPortRange string
 	XrokBinary          string
 	XrokConfig          string
 	MaxCandidates       int // Maximum new candidates admitted per harvest cycle; zero disables the cap.
@@ -136,6 +148,7 @@ func Load(args []string) (*Config, error) {
 	cfg := &Config{
 		XrokBinary:             "xrok",
 		CheckSignedHoneypot:    true,
+		CheckPlainPortRange:    "9000-9019",
 		Workers:                50,
 		MaxCandidates:          10000,
 		Timeout:                30 * time.Second,
@@ -178,6 +191,9 @@ func Load(args []string) (*Config, error) {
 	fs.BoolVar(&ownedDeep, "checkServiceDeep", false, "Require owned-service POST integrity and WebSocket in addition to GET")
 	fs.BoolVar(&ownedSignedHoneypot, "checkSignedHoneypot", true, "Arm the signed plaintext honeypot/anonymity gate on the owned path (quarantines plaintext-tampering exits); only active with an owned service")
 	fs.StringVar(&ownedURL, "checkServiceURL", "", "Owned check-service descriptor (HTTPS URL with signing-key fragment)")
+	var ownedPlainURL, plainPortRange string
+	fs.StringVar(&ownedPlainURL, "checkServicePlainURL", "", "Plaintext (http) owned check-service descriptor for the split checkServiceURL case (raw-TCP endpoint; ignored with checkViaXrok)")
+	fs.StringVar(&plainPortRange, "checkPlainPortRange", "", "Public remote-port range for the xrok raw-TCP plaintext passthrough (default 9000-9019)")
 	fs.StringVar(&ownedCA, "checkServiceCA", "", "Optional CA bundle for the owned HTTPS endpoint")
 	fs.StringVar(&xrokBin, "xrokBinary", "xrok", "Installed xrok executable")
 	fs.StringVar(&xrokConfig, "xrokConfig", "", "Existing xrok profile (default XROK_CONFIG or ~/.xrok/config.yaml)")
@@ -232,8 +248,13 @@ func Load(args []string) (*Config, error) {
 			cfg.CheckServiceDeep = ownedDeep
 		case "checkSignedHoneypot":
 			cfg.CheckSignedHoneypot = ownedSignedHoneypot
+			cfg.CheckSignedHoneypotSet = true
 		case "checkServiceURL":
 			cfg.CheckServiceURL = ownedURL
+		case "checkServicePlainURL":
+			cfg.CheckServicePlainURL = ownedPlainURL
+		case "checkPlainPortRange":
+			cfg.CheckPlainPortRange = plainPortRange
 		case "checkServiceCA":
 			cfg.CheckServiceCA = ownedCA
 		case "xrokBinary":
@@ -247,6 +268,12 @@ func Load(args []string) (*Config, error) {
 	}
 	if cfg.CheckServiceDeep && !cfg.CheckViaXrok && cfg.CheckServiceURL == "" {
 		return nil, fmt.Errorf("checkServiceDeep requires checkViaXrok or checkServiceURL")
+	}
+	if cfg.CheckPlainPortRange == "" {
+		cfg.CheckPlainPortRange = "9000-9019"
+	}
+	if _, _, err := ParsePortRange(cfg.CheckPlainPortRange); err != nil {
+		return nil, err
 	}
 
 	if maxCandidates >= 0 {
@@ -383,35 +410,37 @@ func loadFile(path string, cfg *Config) error {
 }
 
 type fileConfig struct {
-	CheckViaXrok        *bool     `json:"checkViaXrok"`
-	CheckServiceURL     *string   `json:"checkServiceURL"`
-	CheckServiceCA      *string   `json:"checkServiceCA"`
-	CheckServiceDeep    *bool     `json:"checkServiceDeep"`
-	CheckSignedHoneypot *bool     `json:"checkSignedHoneypot"`
-	XrokBinary          *string   `json:"xrokBinary"`
-	XrokConfig          *string   `json:"xrokConfig"`
-	MaxCandidates       *int      `json:"maxCandidates"`
-	Workers             *int      `json:"workers"`
-	Timeout             *string   `json:"timeout"`
-	ConnectTimeout      *string   `json:"connectTimeout"`
-	DBPath              *string   `json:"dbPath"`
-	CheckInterval       *string   `json:"checkInterval"`
-	MaxProxyAge         *string   `json:"maxProxyAge"`
-	MaxRecheckInterval  *string   `json:"maxRecheckInterval"`
-	RelayAddr           *string   `json:"relayAddr"`
-	APIAddr             *string   `json:"apiAddr"`
-	SocksAddr           *string   `json:"socksAddr"`
-	MaxFailover         *int      `json:"maxFailover"`
-	ChainLength         *int      `json:"chainLength"`
-	UDPMode             *string   `json:"udpMode"`
-	SelectionPolicy     *string   `json:"selectionPolicy"`
-	StickyHeader        *string   `json:"stickyHeader"`
-	StickyTTL           *string   `json:"stickyTTL"`
-	Sources             *[]string `json:"sources"`
-	HoneypotCheck       *bool     `json:"honeypotCheck"`
-	GeoLookup           *bool     `json:"geoLookup"`
-	ProxyUser           *string   `json:"proxyUser"`
-	ProxyPass           *string   `json:"proxyPass"`
+	CheckViaXrok         *bool     `json:"checkViaXrok"`
+	CheckServiceURL      *string   `json:"checkServiceURL"`
+	CheckServiceCA       *string   `json:"checkServiceCA"`
+	CheckServiceDeep     *bool     `json:"checkServiceDeep"`
+	CheckSignedHoneypot  *bool     `json:"checkSignedHoneypot"`
+	CheckServicePlainURL *string   `json:"checkServicePlainURL"`
+	CheckPlainPortRange  *string   `json:"checkPlainPortRange"`
+	XrokBinary           *string   `json:"xrokBinary"`
+	XrokConfig           *string   `json:"xrokConfig"`
+	MaxCandidates        *int      `json:"maxCandidates"`
+	Workers              *int      `json:"workers"`
+	Timeout              *string   `json:"timeout"`
+	ConnectTimeout       *string   `json:"connectTimeout"`
+	DBPath               *string   `json:"dbPath"`
+	CheckInterval        *string   `json:"checkInterval"`
+	MaxProxyAge          *string   `json:"maxProxyAge"`
+	MaxRecheckInterval   *string   `json:"maxRecheckInterval"`
+	RelayAddr            *string   `json:"relayAddr"`
+	APIAddr              *string   `json:"apiAddr"`
+	SocksAddr            *string   `json:"socksAddr"`
+	MaxFailover          *int      `json:"maxFailover"`
+	ChainLength          *int      `json:"chainLength"`
+	UDPMode              *string   `json:"udpMode"`
+	SelectionPolicy      *string   `json:"selectionPolicy"`
+	StickyHeader         *string   `json:"stickyHeader"`
+	StickyTTL            *string   `json:"stickyTTL"`
+	Sources              *[]string `json:"sources"`
+	HoneypotCheck        *bool     `json:"honeypotCheck"`
+	GeoLookup            *bool     `json:"geoLookup"`
+	ProxyUser            *string   `json:"proxyUser"`
+	ProxyPass            *string   `json:"proxyPass"`
 }
 
 // splitCommaTrim splits a comma-separated list, trimming blanks.
@@ -476,6 +505,10 @@ func loadINI(data []byte, cfg *Config) error {
 			}
 		case "checkserviceurl":
 			fc.CheckServiceURL = &val
+		case "checkserviceplainurl":
+			fc.CheckServicePlainURL = &val
+		case "checkplainportrange":
+			fc.CheckPlainPortRange = &val
 		case "checkserviceca":
 			fc.CheckServiceCA = &val
 		case "xrokbinary":
@@ -607,6 +640,13 @@ func applyFileConfig(fc fileConfig, cfg *Config) error {
 	}
 	if fc.CheckSignedHoneypot != nil {
 		cfg.CheckSignedHoneypot = *fc.CheckSignedHoneypot
+		cfg.CheckSignedHoneypotSet = true
+	}
+	if fc.CheckServicePlainURL != nil {
+		cfg.CheckServicePlainURL = *fc.CheckServicePlainURL
+	}
+	if fc.CheckPlainPortRange != nil {
+		cfg.CheckPlainPortRange = *fc.CheckPlainPortRange
 	}
 	if fc.XrokBinary != nil {
 		cfg.XrokBinary = *fc.XrokBinary
@@ -723,4 +763,29 @@ func applyFileConfig(fc fileConfig, cfg *Config) error {
 		cfg.ProxyPass = *fc.ProxyPass
 	}
 	return nil
+}
+
+// ParsePortRange parses an inclusive "lo-hi" port range (e.g. "9000-9019") used for the xrok
+// raw-TCP plaintext passthrough. A single value "9000" is treated as "9000-9000".
+func ParsePortRange(s string) (int, int, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, 0, fmt.Errorf("empty port range")
+	}
+	loStr, hiStr, ok := strings.Cut(s, "-")
+	if !ok {
+		loStr, hiStr = s, s
+	}
+	lo, err := strconv.Atoi(strings.TrimSpace(loStr))
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid port range %q: %w", s, err)
+	}
+	hi, err := strconv.Atoi(strings.TrimSpace(hiStr))
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid port range %q: %w", s, err)
+	}
+	if lo <= 0 || hi <= 0 || lo > 65535 || hi > 65535 || hi < lo {
+		return 0, 0, fmt.Errorf("invalid port range %q: ports must be 1-65535 and lo<=hi", s)
+	}
+	return lo, hi, nil
 }

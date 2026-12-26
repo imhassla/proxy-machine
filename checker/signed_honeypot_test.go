@@ -171,6 +171,11 @@ func TestSignedHoneypot_SubstitutingProxyQuarantinedAndExcluded(t *testing.T) {
 	if rows, _ := d.GetProxyRows("http"); len(rows) != 0 {
 		t.Fatalf("quarantined honeypot still in GetProxyRows: %v", rows)
 	}
+	// NON-DELETING: quarantine shadows at read time; the live row must still PHYSICALLY exist
+	// (CountByType counts the raw table without the quarantine exclusion).
+	if n, err := d.CountByType("http"); err != nil || n != 1 {
+		t.Fatalf("CountByType = %d, %v; want the live row still physically present (1), quarantine must not delete", n, err)
+	}
 	// Cannot be re-added.
 	if err := d.StoreProxyTier("http", addr, 0.05, "2031-01-01 00:00:00", "elite"); err != nil {
 		t.Fatal(err)

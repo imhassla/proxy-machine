@@ -139,7 +139,8 @@ type checkResult struct {
 	ok        bool
 	// quarantine, when non-empty, is the reason a proxy must be PERMANENTLY quarantined
 	// (honeypot/plaintext-tamper/leak) — a definitive verdict, never an outage. The cycle
-	// consumer records it in the DB and evicts the proxy; such a result is never "suspended".
+	// consumer records it in the DB, which shadows it at read time (no deletion); such a
+	// result is never "suspended".
 	quarantine string
 }
 
@@ -295,8 +296,9 @@ func (cm *CheckManager) RunCycle(ctx context.Context) {
 			cycleSuspended = true
 			continue
 		}
-		// Permanent quarantine (honeypot/tamper/leak): record it + evict from the live pool,
-		// and drop any adaptive/failure state. It is never re-tested or re-added (forever).
+		// Permanent quarantine (honeypot/tamper/leak): record it (read-time shadowed, never
+		// deleted) and drop any adaptive/failure state. It is never served, re-tested or
+		// re-added (forever).
 		if r.quarantine != "" {
 			quarantinedCount++
 			delete(cm.recheckFails, key)
@@ -719,7 +721,8 @@ func (cm *CheckManager) ValidateAndStoreStream(ctx context.Context, ipPorts <-ch
 			log.Printf("discover: validated %d candidates, stored %d (%d net-new) so far", processed, stored, len(netNew))
 			lastLog = time.Now()
 		}
-		// A honeypot/tamper/leak verdict permanently quarantines the proxy (and evicts it).
+		// A honeypot/tamper/leak verdict permanently quarantines the proxy (shadowed at read
+		// time — never served or re-checked again; the row is not deleted).
 		if r.quarantine != "" {
 			if cm.db != nil {
 				if err := cm.db.Quarantine(r.job.typ, r.job.addr, r.quarantine); err != nil {

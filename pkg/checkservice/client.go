@@ -209,11 +209,16 @@ func (c *Client) plainTransport(proxy string, connectTimeout time.Duration) (*ht
 	if connectTimeout <= 0 {
 		connectTimeout = c.timeout
 	}
+	d := &net.Dialer{Timeout: connectTimeout}
+	if proxy == "" {
+		// Direct plaintext (no proxy): used for tunnel readiness probes against the raw-TCP
+		// plaintext endpoint. Deliberately bypasses HTTP(S)_PROXY environment.
+		return &http.Transport{DialContext: d.DialContext, TLSHandshakeTimeout: connectTimeout, MaxResponseHeaderBytes: 32 << 10, DisableKeepAlives: true}, nil
+	}
 	u, err := url.Parse(proxy)
 	if err != nil || u.Hostname() == "" || u.Port() == "" || u.User != nil {
 		return nil, fmt.Errorf("invalid proxy URL")
 	}
-	d := &net.Dialer{Timeout: connectTimeout}
 	t := &http.Transport{DialContext: d.DialContext, TLSHandshakeTimeout: connectTimeout, MaxResponseHeaderBytes: 32 << 10, DisableKeepAlives: true}
 	switch u.Scheme {
 	case "http", "https":

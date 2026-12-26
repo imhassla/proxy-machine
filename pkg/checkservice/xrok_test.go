@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -223,9 +224,12 @@ func TestProfilePathDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("XROK_CONFIG", path)
-	b, ca, err := isolatedProfile("")
+	b, ca, serverHost, err := isolatedProfile("")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if serverHost != "example.test" {
+		t.Fatalf("server host = %q, want example.test", serverHost)
 	}
 	var p map[string]any
 	if err = yaml.Unmarshal(b, &p); err != nil {
@@ -240,5 +244,76 @@ func TestProfilePathDefaults(t *testing.T) {
 	encoded, _ := json.Marshal(d)
 	if strings.Contains(string(encoded), "secret") {
 		t.Fatal("profile token in descriptor")
+	}
+}
+
+// TestPlainDescriptorConstruction checks the raw-TCP plaintext descriptor is built from the
+// server host + chosen port + the service path + the SAME signing key as the https descriptor,
+// and that a client pinned on the https descriptor accepts it (and rejects a non-http scheme
+// or a different key).
+func TestPlainDescriptorConstruction(t *testing.T) {
+	s, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	plain := s.Descriptor("http://" + net.JoinHostPort("example.test", strconv.Itoa(9001)))
+	wantPrefix := "http://example.test:9001" + s.path + "#"
+	if !strings.HasPrefix(plain, wantPrefix) {
+		t.Fatalf("plain descriptor %q, want prefix %q", plain, wantPrefix)
+	}
+	https := s.Descriptor("https://rand.example.test:8443")
+	c, err := NewClient(https, "", time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetPlaintextDescriptor(plain); err != nil {
+		t.Fatalf("rejected same-key plaintext descriptor: %v", err)
+	}
+	if !c.HoneypotGate() {
+		t.Fatal("gate not armed after SetPlaintextDescriptor")
+	}
+	if err := c.SetPlaintextDescriptor(https); err == nil {
+		t.Fatal("accepted an https descriptor as the plaintext leg")
+	}
+	s2, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s2.Close()
+	if err := c.SetPlaintextDescriptor(s2.Descriptor("http://example.test:9002")); err == nil {
+		t.Fatal("accepted a plaintext descriptor signed by a different key")
+	}
+}
+
+// TestSelectPlainPort exercises the range-retry: it must take the first accepted port, skip
+// rejected ones, and NEVER silently succeed when the whole range is unavailable (so the caller
+// can refuse to run with a disarmed gate).
+func TestSelectPlainPort(t *testing.T) {
+	var tried []int
+	port, err := selectPlainPort(9000, 9019, func(p int) error {
+		tried = append(tried, p)
+		if p < 9003 {
+			return fmt.Errorf("rejected %d", p)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if port != 9003 {
+		t.Fatalf("port = %d, want 9003", port)
+	}
+	if len(tried) != 4 {
+		t.Fatalf("tried %v, want 4 attempts up to 9003", tried)
+	}
+	if _, err := selectPlainPort(9000, 9002, func(int) error { return fmt.Errorf("busy") }); err == nil {
+		t.Fatal("expected an error when the whole range is unavailable")
+	}
+	if _, err := selectPlainPort(0, 10, func(int) error { return nil }); err == nil {
+		t.Fatal("expected an error for an invalid low bound")
+	}
+	if _, err := selectPlainPort(10, 5, func(int) error { return nil }); err == nil {
+		t.Fatal("expected an error for a hi<lo range")
 	}
 }

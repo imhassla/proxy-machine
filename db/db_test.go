@@ -264,12 +264,21 @@ func TestQuarantinePersistenceAndExclusion(t *testing.T) {
 	if err := d.Quarantine("http", addr, "honeypot: plaintext tampered"); err != nil {
 		t.Fatal(err)
 	}
-	// Excluded from everything served, and evicted from the live table in the same op.
+	// Excluded from everything served (read-time shadowing).
 	if got, _ := d.GetProxiesByType("http"); len(got) != 0 {
 		t.Fatalf("quarantined proxy still served: %v", got)
 	}
 	if rows, _ := d.GetProxyRows("http"); len(rows) != 0 {
 		t.Fatalf("quarantined proxy still in rows: %v", rows)
+	}
+	// NON-DELETING: the live row must still PHYSICALLY exist — quarantine shadows it at read
+	// time, it does not delete the row (operator rule: never delete anything).
+	var liveRows int
+	if err := d.conn.QueryRow("SELECT COUNT(*) FROM http WHERE proxy = ?", addr).Scan(&liveRows); err != nil {
+		t.Fatal(err)
+	}
+	if liveRows != 1 {
+		t.Fatalf("Quarantine deleted the live row (count=%d); it must shadow, not delete", liveRows)
 	}
 	if q, err := d.IsQuarantined("http", addr); err != nil || !q {
 		t.Fatalf("IsQuarantined = %v, %v; want true, nil", q, err)

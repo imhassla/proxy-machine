@@ -36,11 +36,14 @@ func (d *DB) ensureQuarantineTable() error {
 }
 
 // Quarantine permanently excludes a (type, proxy) — a honeypot/tamper/leak verdict. It is
-// FOREVER: there is no TTL and PruneStale never touches the _quarantine table. Recording is
-// idempotent (the FIRST reason/timestamp is kept) and, in the same transaction, the proxy is
-// evicted from its live per-type table so it stops being served immediately. Combined with
-// StoreProxyTier refusing quarantined rows and GetProxiesByType/GetProxyRows excluding them,
-// a quarantined proxy can never re-enter the served pool.
+// FOREVER: there is no TTL and PruneStale never touches the _quarantine table. It is
+// NON-DELETING by design (operator rule: never delete any row): it records the quarantine and
+// leaves the live per-type row physically in place, permanently SHADOWED. Recording is
+// idempotent (the FIRST reason/timestamp is kept). Serving safety is enforced entirely at read
+// time — GetProxiesByType/GetProxyRows exclude quarantined rows, StoreProxyTier refuses to
+// (re)write them, ProxyExists counts them as known, RecordDiscovered skips them, and candidate
+// selection skips them — so a quarantined proxy is never served or re-checked without any
+// DELETE ever being issued.
 func (d *DB) Quarantine(proxyType, proxy, reason string) error {
 	if err := validateProxyType(proxyType); err != nil {
 		return err
@@ -48,21 +51,9 @@ func (d *DB) Quarantine(proxyType, proxy, reason string) error {
 	if err := d.ensureQuarantineTable(); err != nil {
 		return err
 	}
-	tx, err := d.conn.Begin()
-	if err != nil {
-		return fmt.Errorf("begin quarantine tx: %w", err)
-	}
 	since := time.Now().UTC().Format("2006-01-02 15:04:05")
-	if _, err := tx.Exec("INSERT OR IGNORE INTO _quarantine (typ, proxy, reason, since) VALUES (?, ?, ?, ?)", proxyType, proxy, reason, since); err != nil {
-		_ = tx.Rollback()
+	if _, err := d.conn.Exec("INSERT OR IGNORE INTO _quarantine (typ, proxy, reason, since) VALUES (?, ?, ?, ?)", proxyType, proxy, reason, since); err != nil {
 		return fmt.Errorf("quarantine %s %s: %w", proxyType, proxy, err)
-	}
-	if _, err := tx.Exec(fmt.Sprintf("DELETE FROM %s WHERE proxy = ?", proxyType), proxy); err != nil {
-		_ = tx.Rollback()
-		return fmt.Errorf("evict quarantined %s %s: %w", proxyType, proxy, err)
-	}
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit quarantine: %w", err)
 	}
 	return nil
 }

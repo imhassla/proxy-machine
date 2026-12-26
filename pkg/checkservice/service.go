@@ -103,25 +103,42 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(405)
 		return
 	}
-	// Only the loopback xrok child can reach this listener. Current xrok replaces
-	// X-Real-IP with its socket peer; fail closed if that metadata is missing.
+	// The HTTP-aware xrok tunnel replaces X-Real-IP with its socket peer (the visitor's
+	// true egress). The plaintext honeypot leg instead reaches this same service over an
+	// xrok RAW-TCP passthrough, which is NOT HTTP-aware and injects no X-Real-IP. Both are
+	// served: trust/integrity comes from the Ed25519 signature over the fresh nonce, not from
+	// X-Real-IP, so a missing origin header no longer fails closed — it selects raw-TCP mode.
 	origin := strings.TrimSpace(r.Header.Get("X-Real-IP"))
-	if net.ParseIP(origin) == nil {
-		http.Error(w, "xrok origin metadata missing", 503)
-		return
-	}
+	xrokFronted := net.ParseIP(origin) != nil
 	headers := make(map[string]string)
 	for _, name := range []string{"Via", "Forwarded", "Client-IP", "X-Client-IP", "X-Forwarded"} {
 		if v := strings.Join(r.Header.Values(name), ", "); v != "" {
 			headers[name] = v
 		}
 	}
-	// Remove only xrok's appended peer, retaining a proxy's original chain.
 	xff := strings.Join(r.Header.Values("X-Forwarded-For"), ",")
-	parts := strings.Split(xff, ",")
-	if len(parts) > 0 && strings.TrimSpace(parts[len(parts)-1]) == origin {
-		if v := strings.TrimSpace(strings.Join(parts[:len(parts)-1], ",")); v != "" {
+	if xrokFronted {
+		// Remove only xrok's appended peer (the last XFF element), retaining a proxy's chain.
+		parts := strings.Split(xff, ",")
+		if len(parts) > 0 && strings.TrimSpace(parts[len(parts)-1]) == origin {
+			if v := strings.TrimSpace(strings.Join(parts[:len(parts)-1], ",")); v != "" {
+				headers["X-Forwarded-For"] = v
+			}
+		}
+	} else {
+		// Raw-TCP passthrough (plaintext honeypot leg): no xrok-appended peer, so record the
+		// proxy's forwarding chain verbatim (drives anonymity/leak classification). The real
+		// egress is unobservable over raw TCP, so use the loopback socket peer as a
+		// syntactically-valid Origin placeholder; honeypot detection needs only the signature.
+		if v := strings.TrimSpace(xff); v != "" {
 			headers["X-Forwarded-For"] = v
+		}
+		if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && net.ParseIP(host) != nil {
+			origin = host
+		} else if ip := strings.TrimSpace(r.RemoteAddr); net.ParseIP(ip) != nil {
+			origin = ip
+		} else {
+			origin = "127.0.0.1"
 		}
 	}
 	o := Observation{Version: 1, Nonce: nonce, Origin: origin, Headers: headers, Method: r.Method}

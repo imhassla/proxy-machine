@@ -95,9 +95,14 @@ On a machine where xrok is already installed and configured:
 # Also require a 64 KiB POST integrity check and a WebSocket exchange:
 ./proxymachine --dbPath owned-checks.db --checkViaXrok --checkServiceDeep --geo=false
 
-# The signed plaintext honeypot/anonymity gate is ON by default (requires the tunnel to
-# also expose plaintext http/port 80); turn it off for HTTPS-only owned checks:
+# The signed plaintext honeypot/anonymity gate is ON by default. With --checkViaXrok the
+# plaintext endpoint is published automatically via an xrok raw-TCP passthrough on a public
+# port in --checkPlainPortRange (default 9000-9019); no extra setup. Turn it off for
+# HTTPS-only owned checks:
 ./proxymachine --dbPath owned-checks.db --checkViaXrok --checkSignedHoneypot=false --geo=false
+
+# Narrow (or change) the public port range the raw-TCP plaintext leg may use:
+./proxymachine --dbPath owned-checks.db --checkViaXrok --checkPlainPortRange 9000-9009 --geo=false
 ```
 
 ProxyMachine resolves `xrok` on PATH and reads `$XROK_CONFIG`, otherwise
@@ -114,12 +119,18 @@ The check service can also run on a different machine. For example, leave the
 configured xrok client on a Mac and the proxy checker on Kali:
 
 ```sh
-# Mac: keep this command running; stdout prints one descriptor.
+# Mac: keep this command running. stdout prints the HTTPS descriptor on line 1, and — when
+# the honeypot gate is on (default) and the raw-TCP leg comes up — the plaintext (http)
+# descriptor on line 2.
 ./proxymachine check-service
 
-# Kali: quote the complete descriptor, including its #public-key fragment.
-./proxymachine --dbPath owned-checks.db --checkServiceURL 'PASTE_DESCRIPTOR_HERE' --geo=false
-# The same flags work with `validate` and `discover`.
+# Kali: quote each complete descriptor, including its #public-key fragment.
+./proxymachine --dbPath owned-checks.db \
+  --checkServiceURL 'PASTE_HTTPS_DESCRIPTOR_LINE1' \
+  --checkServicePlainURL 'PASTE_PLAINTEXT_DESCRIPTOR_LINE2' --geo=false
+# The same flags work with `validate` and `discover`. If you omit --checkServicePlainURL,
+# the honeypot gate stays DISARMED (HTTPS-only), unless you pass --checkSignedHoneypot
+# explicitly, which then fails fast rather than silently running without the gate.
 ```
 
 Use `--checkServiceCA path/to/ca.pem` for a private endpoint CA. Managed mode inherits
@@ -154,10 +165,13 @@ when comparing against the default public checker: repeated failures against the
 owned target can prune proxies that work for other ports. `/stats` reports
 `validation_mode: "owned"` or `"public"`.
 
-The service trusts current xrok's loopback-delivered `X-Real-IP` as the visitor peer,
-retains any earlier X-Forwarded-For chain for leak detection, and removes metadata
-added by xrok. Missing valid origin metadata fails readiness. SOCKS5 UDP ASSOCIATE
-continues to obey `--udpMode` independently of the TCP checker.
+Over the HTTP-aware HTTPS tunnel the service trusts xrok's loopback-delivered `X-Real-IP`
+as the visitor peer, retains any earlier X-Forwarded-For chain for leak detection, and
+removes the metadata xrok added. Over the raw-TCP plaintext leg xrok is not HTTP-aware and
+injects no `X-Real-IP`; the service tolerates that (trust comes from the Ed25519 signature
+over the nonce, not from origin metadata), records the proxy's forwarding chain verbatim,
+and uses the socket peer as the Origin placeholder. SOCKS5 UDP ASSOCIATE continues to obey
+`--udpMode` independently of the TCP checker.
 
 ### Signed plaintext honeypot gate and permanent quarantine
 
@@ -181,17 +195,24 @@ fresh nonce, which a content-substituting exit cannot forge:
   *inconclusive*: integrity is not positively confirmed, so the proxy is **not served**,
   but it is not quarantined.
 
-A quarantined proxy is evicted from its pool, excluded from every API/relay response
+A quarantined proxy is excluded from every API/relay response
 (`GetProxiesByType`/`GetProxyRows`), refused by the store path, and never re-tested or
 re-added by harvesting/discovery. Quarantine is **forever** — no TTL, never pruned by
-retention. The `_quarantine` table persists it across restarts.
+retention. It is also **non-deleting**: the live row is left physically in place and merely
+shadowed at read time by the `_quarantine` table (which persists across restarts), so no
+proxy row is ever deleted by the quarantine path.
 
-The plaintext leg requires the owned service to be reachable over **plaintext http (port
-80)** to the same backend as the HTTPS tunnel (the service serves the identical signed
-`/probe` over http; the descriptor is derived by scheme-swap). If your tunnel fronts only
-443, pass `--checkSignedHoneypot=false` to fall back to the prior HTTPS-only owned checks,
-in which accepted proxies keep an **unknown** anonymity tier. This gate does not test UDP,
-ICMP or QUIC.
+The plaintext leg reaches the SAME signed service over an **xrok raw-TCP passthrough** — not
+the HTTPS tunnel. With `--checkViaXrok` it is set up automatically: after the HTTPS tunnel is
+ready, ProxyMachine opens `xrok tcp` to the same local listener on a public port taken from
+`--checkPlainPortRange` (default `9000-9019`), trying ports until one is accepted, and builds
+the plaintext descriptor as `http://<xrok-server-host>:<port><path>#<same-pubkey>`. For the
+split `check-service`/`--checkServiceURL` deployment, pass the printed plaintext descriptor via
+`--checkServicePlainURL`. If the plaintext leg cannot be established (whole range busy/denied,
+or no `--checkServicePlainURL` supplied): when `--checkSignedHoneypot` was set **explicitly**,
+startup **fails** (never silently starving the pool); when it is on by **default**, the gate is
+**disarmed** with a warning and checks fall back to HTTPS-only (accepted proxies keep an
+**unknown** anonymity tier). This gate does not test UDP, ICMP or QUIC.
 
 ## Stable proxy routes and diagnostics
 

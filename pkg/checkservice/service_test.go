@@ -118,7 +118,7 @@ func TestEndpointBoundsAndMissingMetadata(t *testing.T) {
 		origin string
 		nonce  string
 		code   int
-	}{{"", "", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 503}, {strings.Repeat("a", maxBody+1), "9.9.9.9", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 413}, {"", "9.9.9.9", "bad", 400}} {
+	}{{strings.Repeat("a", maxBody+1), "9.9.9.9", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 413}, {"", "9.9.9.9", "bad", 400}} {
 		r := httptest.NewRequest("POST", s.path+"/probe?nonce="+tc.nonce, strings.NewReader(tc.body))
 		r.Header.Set("X-Real-IP", tc.origin)
 		w := httptest.NewRecorder()
@@ -126,6 +126,24 @@ func TestEndpointBoundsAndMissingMetadata(t *testing.T) {
 		if w.Code != tc.code {
 			t.Fatalf("status %d, want %d", w.Code, tc.code)
 		}
+	}
+	// Raw-TCP plaintext leg: xrok is not HTTP-aware there, so NO X-Real-IP is injected. The
+	// service must still serve a valid signed Observation — honeypot detection relies on the
+	// Ed25519 signature, not origin metadata — using the socket peer as the Origin placeholder.
+	n := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	r := httptest.NewRequest("GET", s.path+"/probe?nonce="+n, nil)
+	r.RemoteAddr = "203.0.113.7:5555"
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("raw-tcp (no X-Real-IP) status %d, want 200", w.Code)
+	}
+	o, err := c.verify(w.Body.Bytes(), n)
+	if err != nil {
+		t.Fatalf("raw-tcp signed observation did not verify: %v", err)
+	}
+	if o.Origin != "203.0.113.7" {
+		t.Fatalf("raw-tcp Origin = %q, want socket peer 203.0.113.7", o.Origin)
 	}
 	// Oversized signed envelopes are rejected before decoding their signature.
 	ts := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = io.WriteString(w, strings.Repeat("x", 33<<10)) }))
