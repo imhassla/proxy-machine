@@ -190,7 +190,9 @@ fresh nonce, which a content-substituting exit cannot forge:
   body, bad/missing signature, nonce/digest mismatch) ⇒ **honeypot** ⇒ **permanent
   quarantine**.
 - A transparent proxy that leaks the checker's egress IP (in the Observation origin or a
-  revealing header) ⇒ **permanent quarantine** (leaking).
+  revealing header) ⇒ **plain reject** (`ok=false`), **not** quarantine. It relayed plaintext
+  faithfully, so it is not a honeypot — it is simply not served this cycle and stays **re-check
+  eligible** like any ordinary validation failure. Only genuine tamper/substitution quarantines.
 - Any other plaintext failure (the proxy cannot carry plaintext to the service) is
   *inconclusive*: integrity is not positively confirmed, so the proxy is **not served**,
   but it is not quarantined.

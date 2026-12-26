@@ -189,10 +189,12 @@ func TestSignedHoneypot_SubstitutingProxyQuarantinedAndExcluded(t *testing.T) {
 }
 
 // (b) A faithful relay is KEPT, with the anonymity tier read from the signed plaintext
-// Observation (elite with no revealing headers; anonymous when it adds one; transparent/leaking
-// — permanently quarantined — when it echoes our IP).
+// Observation (elite with no revealing headers; anonymous when it adds one). A transparent
+// proxy that LEAKS our egress IP is a plain REJECT (NOT a honeypot): ok=false, no quarantine,
+// and it stays re-check eligible — only genuine tamper/substitution is quarantined.
 func TestSignedHoneypot_FaithfulProxyKeptWithTier(t *testing.T) {
-	cm, _ := ownedPlaintextFixture(t, ownedCfg(), newTestDB(t))
+	d := newTestDB(t)
+	cm, _ := ownedPlaintextFixture(t, ownedCfg(), d)
 	sip := "1.1.1.1"
 
 	t.Run("elite", func(t *testing.T) {
@@ -209,11 +211,33 @@ func TestSignedHoneypot_FaithfulProxyKeptWithTier(t *testing.T) {
 			t.Fatalf("faithful anonymous proxy: tier=%q ok=%v reason=%q", tier, ok, reason)
 		}
 	})
-	t.Run("transparent_leak_quarantined", func(t *testing.T) {
+	t.Run("transparent_leak_reject_not_quarantined", func(t *testing.T) {
 		addr := faithfulProxy(t, map[string]string{"X-Forwarded-For": sip}) // echoes OUR IP
 		_, _, ok, reason := cm.check(context.Background(), sip, proxyJob{typ: "http", addr: addr})
-		if ok || !strings.Contains(reason, "leaking") {
-			t.Fatalf("transparent/leaking proxy: ok=%v reason=%q; want reject + leak quarantine", ok, reason)
+		// Leaking/transparent = plain reject: ok=false AND empty reason (no quarantine verdict).
+		if ok || reason != "" {
+			t.Fatalf("transparent/leaking proxy: ok=%v reason=%q; want plain reject (ok=false, empty reason, NO quarantine)", ok, reason)
+		}
+		// It must NOT be quarantined...
+		if q, _ := d.IsQuarantined("http", addr); q {
+			t.Fatalf("leaking proxy was quarantined; policy = reject only")
+		}
+		if list, _ := d.QuarantinedList(); len(list) != 0 {
+			t.Fatalf("leaking proxy created a quarantine row: %+v", list)
+		}
+		// ...and must stay re-check eligible: storable and served later.
+		if err := d.StoreProxy("http", addr, 0.1, "2030-01-01 00:00:00"); err != nil {
+			t.Fatal(err)
+		}
+		got, _ := d.GetProxiesByType("http")
+		found := false
+		for _, p := range got {
+			if p == addr {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("leaking proxy not re-addable/servable (should be re-check eligible): %v", got)
 		}
 	})
 }

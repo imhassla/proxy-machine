@@ -138,7 +138,7 @@ type checkResult struct {
 	anon      string
 	ok        bool
 	// quarantine, when non-empty, is the reason a proxy must be PERMANENTLY quarantined
-	// (honeypot/plaintext-tamper/leak) — a definitive verdict, never an outage. The cycle
+	// (honeypot: plaintext tamper/substitution only) — a definitive verdict, never an outage. The cycle
 	// consumer records it in the DB, which shadows it at read time (no deletion); such a
 	// result is never "suspended".
 	quarantine string
@@ -296,7 +296,7 @@ func (cm *CheckManager) RunCycle(ctx context.Context) {
 			cycleSuspended = true
 			continue
 		}
-		// Permanent quarantine (honeypot/tamper/leak): record it (read-time shadowed, never
+		// Permanent quarantine (honeypot: plaintext tamper/substitution only): record it (read-time shadowed, never
 		// deleted) and drop any adaptive/failure state. It is never served, re-tested or
 		// re-added (forever).
 		if r.quarantine != "" {
@@ -423,7 +423,7 @@ func (cm *CheckManager) RunCycle(ctx context.Context) {
 	}
 	quarNote := ""
 	if quarantinedCount > 0 {
-		quarNote = fmt.Sprintf(", %d quarantined (honeypot/leak)", quarantinedCount)
+		quarNote = fmt.Sprintf(", %d quarantined (honeypot)", quarantinedCount)
 	}
 	log.Printf("checker: cycle done in %s: %d/%d validated OK (http=%d https=%d socks4=%d socks5=%d), %d pruned dead%s%s",
 		time.Since(start).Round(time.Second), okCount, len(jobs),
@@ -646,7 +646,7 @@ func (cm *CheckManager) validateStreamChan(ctx context.Context, sip string, work
 					cm.scheduling.lastRecheckLag.Store(int64(lag))
 				}
 				rt, anon, ok, quarantine := cm.check(ctx, sip, job)
-				// A quarantine verdict (honeypot/tamper/leak) is definitive — never excuse it
+				// A quarantine verdict (honeypot: tamper/substitution) is definitive — never excuse it
 				// as an endpoint outage. Only an ordinary failure (no reason) may be suspended.
 				suspended := false
 				if !ok && quarantine == "" && cm.owned != nil {
@@ -721,7 +721,7 @@ func (cm *CheckManager) ValidateAndStoreStream(ctx context.Context, ipPorts <-ch
 			log.Printf("discover: validated %d candidates, stored %d (%d net-new) so far", processed, stored, len(netNew))
 			lastLog = time.Now()
 		}
-		// A honeypot/tamper/leak verdict permanently quarantines the proxy (shadowed at read
+		// A honeypot (tamper/substitution) verdict permanently quarantines the proxy (shadowed at read
 		// time — never served or re-checked again; the row is not deleted).
 		if r.quarantine != "" {
 			if cm.db != nil {
@@ -846,10 +846,12 @@ func classifyAnon(sip string, res ipResult) (tier string, leaked bool) {
 // dead proxy (no point trying other endpoints through it). Closes idle connections so a
 // full sweep doesn't leak a transport/fd per proxy.
 //
-// The final return value is a QUARANTINE REASON: when non-empty the proxy tampered with
-// plaintext (honeypot) or leaked our IP (transparent) and must be permanently excluded —
-// this is distinct from an empty reason with ok=false, which is an ordinary (prune-eligible,
-// possibly transient) failure.
+// The final return value is a QUARANTINE REASON, and ONLY genuine tamper/substitution earns
+// it: when non-empty the proxy returned a plaintext body that is not a validly-signed fresh
+// Observation (honeypot/echo/forgery) and must be permanently excluded. A transparent proxy
+// that LEAKS our egress IP but relays faithfully is NOT a honeypot — it is a plain reject
+// (empty reason, ok=false), re-check eligible like any ordinary (prune-eligible, possibly
+// transient) failure.
 func (cm *CheckManager) check(ctx context.Context, sip string, job proxyJob) (float64, string, bool, string) {
 	if sip == "" {
 		return 0, "", false, ""
@@ -879,9 +881,13 @@ func (cm *CheckManager) check(ctx context.Context, sip string, job proxyJob) (fl
 			}
 			tier, leaked := classifyAnon(sip, ipResult{origin: op.Origin, headers: op.Headers, hasHeaders: true})
 			if leaked {
-				// Transparent proxy leaking our egress IP (Origin or a revealing header) →
-				// permanent quarantine.
-				return 0, "", false, "leaking: checker egress IP observed on the signed plaintext leg"
+				// Transparent proxy leaking our egress IP (Origin or a revealing header). This is
+				// a low-anonymity verdict, NOT tampering — the proxy relayed our signed plaintext
+				// faithfully. Per operator policy it is a plain REJECT (ok=false, no quarantine):
+				// never served this cycle, but re-check eligible like any ordinary failure. Only
+				// genuine tamper/substitution (ErrTampered above) earns permanent quarantine.
+				log.Printf("checker: rejected %s %s (transparent/leaking egress IP), re-check eligible", job.typ, job.addr)
+				return 0, "", false, ""
 			}
 			return time.Since(start).Seconds(), tier, true, ""
 		}
